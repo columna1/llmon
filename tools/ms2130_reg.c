@@ -1,0 +1,295 @@
+/*
+ * ms2130_reg - Live XDATA / hardware register reader & writer for MS2130/MS213xS
+ * Uses the HID vendor interface (IF 4) so UVC video streaming stays active.
+ */
+#include <stdio.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <stdbool.h>
+#include <string.h>
+#include <libusb.h>
+
+#define HID_REPORT_GET 0x01
+#define HID_REPORT_SET 0x09
+#define CTRL_TIMEOUT   300
+
+typedef struct {
+    uint16_t vid, pid;
+    uint8_t hid_if;
+    bool ms213xs;
+    const char *name;
+} adapter_t;
+
+static const adapter_t known_devices[] = {
+    { 0x345f, 0x2130, 4, false, "MS2130" },
+    { 0x345f, 0x2131, 4, false, "MS2131" },
+    { 0x345f, 0x2132, 4, true,  "MS2130S" },
+    { 0x345f, 0x2133, 4, true,  "MS2131S" },
+};
+
+static libusb_device_handle *devh = NULL;
+static bool is_ms213xs = false;
+static uint8_t ms_hid_if = 4;
+
+static int open_ms2130(int target_idx) {
+    libusb_device **list = NULL;
+    ssize_t cnt = libusb_get_device_list(NULL, &list);
+    if (cnt < 0) return -1;
+
+    int found = 0;
+    for (ssize_t i = 0; i < cnt; i++) {
+        struct libusb_device_descriptor desc;
+        if (libusb_get_device_descriptor(list[i], &desc) != 0) continue;
+        for (size_t k = 0; k < sizeof(known_devices)/sizeof(known_devices[0]); k++) {
+            if (desc.idVendor == known_devices[k].vid && desc.idProduct == known_devices[k].pid) {
+                if (found == target_idx) {
+                    int r = libusb_open(list[i], &devh);
+                    if (r == 0) {
+                        is_ms213xs = known_devices[k].ms213xs;
+                        ms_hid_if = known_devices[k].hid_if;
+                        fprintf(stderr, "Opened %s (bus %u addr %u, %04x:%04x)\n",
+                                known_devices[k].name,
+                                libusb_get_bus_number(list[i]),
+                                libusb_get_device_address(list[i]),
+                                desc.idVendor, desc.idProduct);
+                        libusb_free_device_list(list, 1);
+                        int cfg = 0;
+                        if (libusb_get_configuration(devh, &cfg) == 0 && cfg == 0) {
+                            libusb_set_configuration(devh, 1);
+                        }
+                        if (libusb_kernel_driver_active(devh, ms_hid_if) == 1) {
+                            libusb_detach_kernel_driver(devh, ms_hid_if);
+                        }
+                        r = libusb_claim_interface(devh, ms_hid_if);
+                        if (r < 0) {
+                            fprintf(stderr, "claim_interface(%u) failed: %s\n", ms_hid_if, libusb_strerror(r));
+                            return r;
+                        }
+                        return 0;
+                    } else {
+                        fprintf(stderr, "libusb_open failed: %s (try sudo or udev rule)\n", libusb_strerror(r));
+                    }
+                }
+                found++;
+            }
+        }
+    }
+    libusb_free_device_list(list, 1);
+    fprintf(stderr, "No matching MS2130 device found (index %d, found %d)\n", target_idx, found);
+    return -1;
+}
+
+static int hid_set(const uint8_t *data, size_t len) {
+    uint8_t tmp[65];
+    const uint8_t *buf = data;
+    size_t tlen = len;
+    if (is_ms213xs) {
+        tmp[0] = 0x01;
+        memcpy(tmp + 1, data, len);
+        buf = tmp;
+        tlen = len + 1;
+    }
+    return libusb_control_transfer(devh,
+        LIBUSB_REQUEST_TYPE_CLASS | LIBUSB_RECIPIENT_INTERFACE | LIBUSB_ENDPOINT_OUT,
+        HID_REPORT_SET, (3 << 8) | 0x01, ms_hid_if, (unsigned char *)buf, (uint16_t)tlen, CTRL_TIMEOUT);
+}
+
+static int hid_get(uint8_t *data, size_t len) {
+    uint8_t tmp[64];
+    uint8_t *buf = is_ms213xs ? tmp : data;
+    size_t tlen = is_ms213xs ? 64 : len;
+    int r = libusb_control_transfer(devh,
+        LIBUSB_REQUEST_TYPE_CLASS | LIBUSB_RECIPIENT_INTERFACE | LIBUSB_ENDPOINT_IN,
+        HID_REPORT_GET, (3 << 8) | 0x01, ms_hid_if, buf, (uint16_t)tlen, CTRL_TIMEOUT);
+    if (r >= 0 && is_ms213xs) memcpy(data, tmp + 1, len);
+    return r;
+}
+
+static int ms_read_reg(uint16_t addr, uint8_t *val) {
+    uint8_t cmd[8] = { 0xb5, (uint8_t)(addr >> 8), (uint8_t)(addr & 0xff) };
+    uint8_t resp[8] = {0};
+    int r = hid_set(cmd, sizeof(cmd));
+    if (r < 0) { fprintf(stderr, "hid_set err: %s\n", libusb_strerror(r)); return r; }
+    r = hid_get(resp, sizeof(resp));
+    if (r < 0) { fprintf(stderr, "hid_get err: %s\n", libusb_strerror(r)); return r; }
+    *val = resp[3];
+    return 0;
+}
+
+static int ms_write_reg(uint16_t addr, uint8_t val) {
+    uint8_t cmd[8] = { 0xb6, (uint8_t)(addr >> 8), (uint8_t)(addr & 0xff), val };
+    return hid_set(cmd, sizeof(cmd));
+}
+
+static void dump_range(const char *label, uint16_t start, uint16_t len) {
+    printf("\n=== %s (0x%04X..0x%04X) ===\n", label, start, (uint16_t)(start + len - 1));
+    for (uint16_t off = 0; off < len; off += 16) {
+        printf("  %04X:", (uint16_t)(start + off));
+        for (uint16_t j = 0; j < 16 && (off + j) < len; j++) {
+            uint8_t v = 0;
+            if (ms_read_reg((uint16_t)(start + off + j), &v) < 0) {
+                printf(" ??");
+            } else {
+                printf(" %02x", v);
+            }
+        }
+        printf("\n");
+    }
+}
+
+static void decode_timing(const char *name, uint16_t base) {
+    uint8_t b[21] = {0};
+    for (int i = 0; i < 21; i++) {
+        if (ms_read_reg((uint16_t)(base + i), &b[i]) < 0) return;
+    }
+    uint16_t htot  = (b[1] << 8) | b[2];
+    uint16_t vtot  = (b[3] << 8) | b[4];
+    uint16_t hact  = (b[5] << 8) | b[6];
+    uint16_t vact  = (b[7] << 8) | b[8];
+    uint16_t pclk  = (b[9] << 8) | b[10];
+    uint16_t vfreq = (b[11] << 8) | b[12];
+    printf("  %s @0x%04X: %ux%u (tot %ux%u) pclk=%.2f MHz vfreq=%.2f Hz pol=0x%02x\n",
+           name, base, hact, vact, htot, vtot, pclk / 100.0, vfreq / 100.0, b[0]);
+}
+
+static void ms_write_u16le(uint16_t addr, uint16_t val) {
+    ms_write_reg(addr, (uint8_t)(val & 0xff));
+    ms_write_reg((uint16_t)(addr + 1), (uint8_t)(val >> 8));
+}
+
+static void set_output_timing(uint16_t htot, uint16_t vtot, uint16_t hstart, uint16_t vstart, uint16_t hsw, uint16_t vsw) {
+    uint16_t hend = (uint16_t)(hstart + 1920);
+    uint16_t vend = (uint16_t)(vstart + 1080);
+    if (hend >= htot || vend >= vtot) {
+        fprintf(stderr, "Refusing unsafe timing: HDE_END=%u >= htot=%u or VDE_END=%u >= vtot=%u\n",
+                hend, htot, vend, vtot);
+        return;
+    }
+    ms_write_u16le(0xf622, htot);
+    ms_write_u16le(0xf624, vtot);
+    ms_write_u16le(0xf626, hsw);
+    ms_write_u16le(0xf628, vsw);
+    const uint16_t bases[3] = { 0xf62e, 0xf63a, 0xf646 };
+    for (int i = 0; i < 3; i++) {
+        ms_write_u16le(bases[i] + 0, hstart);
+        ms_write_u16le(bases[i] + 2, hend);
+        ms_write_u16le(bases[i] + 4, vstart);
+        ms_write_u16le(bases[i] + 6, vend);
+    }
+    ms_write_reg(0xf620, 0x01);
+    printf("Applied 1080p timing: tot=%ux%u HDE=%u..%u VDE=%u..%u (hsw=%u vsw=%u)\n",
+           htot, vtot, hstart, hend, vstart, vend, hsw, vsw);
+}
+
+static void usage(const char *prog) {
+    fprintf(stderr,
+        "Usage: %s [-i dev_index] <command> [args...]\n"
+        "Commands:\n"
+        "  snapshot                       Dump key video/SDRAM/UVC regs & live timings\n"
+        "  lowlat                         Apply single-buffer + tight blanking + bypass\n"
+        "  restore                        Restore stock 1080p60 double-buffer & timing\n"
+        "  timing <htot> <vtot> [hs] [vs] Set 1080p output timing (decimal)\n"
+        "  dump <addr_hex> <len_hex>      Dump XDATA register range\n"
+        "  read <addr_hex>                Read single XDATA register\n"
+        "  write <addr_hex> <val_hex>     Write single XDATA register\n"
+        "  mod <addr_hex> <mask> <val>    Read-modify-write register\n",
+        prog);
+}
+
+int main(int argc, char **argv) {
+    int dev_idx = 0;
+    int argi = 1;
+    if (argc > 2 && strcmp(argv[1], "-i") == 0) {
+        dev_idx = atoi(argv[2]);
+        argi = 3;
+    }
+    if (argi >= argc) {
+        usage(argv[0]);
+        return 1;
+    }
+
+    if (libusb_init(NULL) < 0) return 1;
+    if (open_ms2130(dev_idx) < 0) {
+        libusb_exit(NULL);
+        return 1;
+    }
+
+    const char *cmd = argv[argi];
+    int ret = 0;
+
+    if (strcmp(cmd, "snapshot") == 0) {
+        printf("\n=== Live Timing Structs (25ce_b559 XDATA layout) ===\n");
+        decode_timing("out_timing", 0x19e2);
+        decode_timing("in_timing ", 0x19f8);
+        dump_range("F03x Video Routing", 0xf030, 0x10);
+        dump_range("F50x-F51x SDRAM/Clk", 0xf500, 0x20);
+        dump_range("F58x-F5Ax SDRAM/FRC", 0xf580, 0x30);
+        dump_range("F5Cx-F5Ex Mem/Sync",  0xf5c0, 0x30);
+        dump_range("F60x-F62x Video Proc", 0xf600, 0x30);
+        dump_range("F65x-F66x Scaler",     0xf650, 0x20);
+        dump_range("F6Bx Sharpen/BCSH",    0xf6b0, 0x10);
+        dump_range("FC0x-FC3x USB/UVC",    0xfc00, 0x40);
+    } else if (strcmp(cmd, "lowlat") == 0) {
+        // 1. Single-buffer SDRAM
+        ms_write_reg(0xf596, 0x00);
+        ms_write_reg(0xf589, 0x0f);
+        printf("Enabled single-buffer SDRAM (F596=00, F589=0F)\n");
+        // 2. Reduced blanking keeping full H-back-porch (96) for SDRAM line prefetch
+        set_output_timing(2032, 1104, 96, 20, 44, 5);
+        // 3. Disable sharpening & luma/chroma range-lift
+        ms_write_reg(0xf6b0, 0x00);
+        ms_write_reg(0xf6be, 0x11);
+        ms_write_reg(0xf6bf, 0x11);
+        printf("Disabled sharpening & luma/chroma processing (F6B0=00, F6BE=11, F6BF=11)\n");
+    } else if (strcmp(cmd, "restore") == 0) {
+        ms_write_reg(0xf596, 0x10);
+        ms_write_reg(0xf589, 0x1f);
+        set_output_timing(2320, 1125, 96, 20, 44, 5);
+        ms_write_reg(0xf6b0, 0x01);
+        ms_write_reg(0xf6be, 0x00);
+        ms_write_reg(0xf6bf, 0x00);
+        printf("Restored stock 1080p60 settings\n");
+    } else if (strcmp(cmd, "timing") == 0 && argi + 2 < argc) {
+        uint16_t htot = (uint16_t)atoi(argv[argi+1]);
+        uint16_t vtot = (uint16_t)atoi(argv[argi+2]);
+        uint16_t hs = (argi + 3 < argc) ? (uint16_t)atoi(argv[argi+3]) : 16;
+        uint16_t vs = (argi + 4 < argc) ? (uint16_t)atoi(argv[argi+4]) : 4;
+        set_output_timing(htot, vtot, hs, vs, hs >= 8 ? 8 : 4, vs >= 2 ? 2 : 1);
+    } else if (strcmp(cmd, "dump") == 0 && argi + 2 < argc) {
+        uint16_t addr = (uint16_t)strtoul(argv[argi+1], NULL, 16);
+        uint16_t len  = (uint16_t)strtoul(argv[argi+2], NULL, 16);
+        dump_range("Dump", addr, len);
+    } else if (strcmp(cmd, "read") == 0 && argi + 1 < argc) {
+        uint16_t addr = (uint16_t)strtoul(argv[argi+1], NULL, 16);
+        uint8_t v = 0;
+        ret = ms_read_reg(addr, &v);
+        if (ret == 0) printf("0x%04X = 0x%02X\n", addr, v);
+    } else if (strcmp(cmd, "write") == 0 && argi + 2 < argc) {
+        uint16_t addr = (uint16_t)strtoul(argv[argi+1], NULL, 16);
+        uint8_t val   = (uint8_t)strtoul(argv[argi+2], NULL, 16);
+        uint8_t old = 0, cur = 0;
+        ms_read_reg(addr, &old);
+        ret = ms_write_reg(addr, val);
+        ms_read_reg(addr, &cur);
+        printf("0x%04X: 0x%02X -> write 0x%02X -> readback 0x%02X\n", addr, old, val, cur);
+    } else if (strcmp(cmd, "mod") == 0 && argi + 3 < argc) {
+        uint16_t addr = (uint16_t)strtoul(argv[argi+1], NULL, 16);
+        uint8_t mask  = (uint8_t)strtoul(argv[argi+2], NULL, 16);
+        uint8_t val   = (uint8_t)strtoul(argv[argi+3], NULL, 16);
+        uint8_t old = 0, cur = 0;
+        ms_read_reg(addr, &old);
+        uint8_t nval = (uint8_t)((old & ~mask) | (val & mask));
+        ret = ms_write_reg(addr, nval);
+        ms_read_reg(addr, &cur);
+        printf("0x%04X: 0x%02X -> mod(mask=0x%02X,val=0x%02X)=0x%02X -> readback 0x%02X\n",
+               addr, old, mask, val, nval, cur);
+    } else {
+        usage(argv[0]);
+        ret = 1;
+    }
+
+    libusb_release_interface(devh, ms_hid_if);
+    libusb_close(devh);
+    libusb_exit(NULL);
+    return ret < 0 ? 1 : ret;
+}

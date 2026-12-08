@@ -1,0 +1,312 @@
+#!/usr/bin/env python3
+"""Desktop launcher for the native LLMon viewer (no frames pass through Python)."""
+import json
+import os
+import pathlib
+import queue
+import subprocess
+import sys
+import threading
+import tkinter as tk
+from tkinter import ttk
+
+ROOT = pathlib.Path(__file__).resolve().parent
+BINARY = ROOT / "build" / "llmon"
+
+
+class Launcher:
+    def __init__(self, root):
+        self.root = root
+        self.devices = []
+        self.process = None
+        self.messages = queue.Queue()
+        self.scan_id = 0
+        self.closing = False
+        self.updating_audio = False
+        self.audio_pending = False
+        root.title("LLMon · USB capture viewer & KVM")
+        root.geometry("710x820")
+        root.minsize(650, 800)
+        root.configure(bg="#11151c")
+        style = ttk.Style()
+        style.theme_use("clam")
+        style.configure("TFrame", background="#11151c")
+        style.configure("TLabel", background="#11151c", foreground="#e9eef7", font=("Sans", 11))
+        style.configure("Title.TLabel", font=("Sans", 26, "bold"))
+        style.configure("Muted.TLabel", foreground="#a1adbe", font=("Sans", 10))
+        style.configure("TCheckbutton", background="#11151c", foreground="#e9eef7")
+        style.map("TCheckbutton", background=[("active", "#11151c")])
+        style.configure("TButton", padding=(14, 10), font=("Sans", 11))
+        style.configure("Go.TButton", background="#91efbd", foreground="#10251b", font=("Sans", 12, "bold"))
+        style.map("Go.TButton", background=[("active", "#b7ffd6")])
+        panel = ttk.Frame(root, padding=28)
+        panel.pack(fill="both", expand=True)
+        ttk.Label(panel, text="LLMon", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(panel, text="A direct line from your capture card to your screen.", style="Muted.TLabel").pack(anchor="w", pady=(3, 24))
+        row = ttk.Frame(panel)
+        row.pack(fill="x")
+        ttk.Label(row, text="CAPTURE DEVICE", style="Muted.TLabel").pack(side="left")
+        self.refresh = ttk.Button(row, text="Refresh", command=self.scan)
+        self.refresh.pack(side="right")
+        self.device = ttk.Combobox(panel, state="readonly", font=("Sans", 11))
+        self.device.pack(fill="x", pady=(8, 16))
+        self.device.bind("<<ComboboxSelected>>", self.select_device)
+        ttk.Label(panel, text="VIDEO MODE", style="Muted.TLabel").pack(anchor="w")
+        self.mode = ttk.Combobox(panel, state="readonly", font=("Sans", 11))
+        self.mode.pack(fill="x", pady=(8, 15))
+        ttk.Label(panel, text="CAPTURE AUDIO", style="Muted.TLabel").pack(anchor="w")
+        self.audio = ttk.Combobox(panel, state="readonly", font=("Sans", 11), values=["Automatic · match capture card", "Off"])
+        self.audio.current(0)
+        self.audio.pack(fill="x", pady=(8, 12))
+        ttk.Label(panel, text="AUDIO OUTPUT", style="Muted.TLabel").pack(anchor="w")
+        self.audio_output = ttk.Combobox(panel, state="readonly", font=("Sans", 11), values=["System default"])
+        self.audio_output.current(0)
+        self.audio_output.pack(fill="x", pady=(8, 12))
+        volume_row = ttk.Frame(panel)
+        volume_row.pack(fill="x", pady=(0, 16))
+        self.volume = tk.DoubleVar(value=70)
+        self.volume_label = tk.StringVar(value="Volume 70%")
+        self.muted = tk.BooleanVar(value=False)
+        ttk.Label(volume_row, textvariable=self.volume_label, width=13).pack(side="left")
+        ttk.Scale(volume_row, from_=0, to=100, variable=self.volume, command=self.volume_changed).pack(side="left", fill="x", expand=True, padx=10)
+        ttk.Checkbutton(volume_row, text="Mute", variable=self.muted, command=self.audio_changed).pack(side="right")
+        self.fullscreen = tk.BooleanVar(value=False)
+        ttk.Checkbutton(panel, text="Open fullscreen", variable=self.fullscreen).pack(anchor="w")
+        ttk.Label(panel, text="KVM INPUT PASSTHROUGH (UDP host or serial HID)", style="Muted.TLabel").pack(anchor="w", pady=(14, 0))
+        self.kvm = ttk.Combobox(panel, state="normal", font=("Sans", 11), values=["Off"])
+        self.kvm.set("Off")
+        self.kvm.pack(fill="x", pady=(6, 8))
+        self.kvm_abs = tk.BooleanVar(value=False)
+        ttk.Checkbutton(panel, text="Absolute mouse (desktop/VNC mode; leave unchecked for 3D games)", variable=self.kvm_abs).pack(anchor="w")
+        ttk.Label(panel, text="Latest frame only  ·  VSync off  ·  Small audio buffer", style="Muted.TLabel").pack(anchor="w", pady=(14, 4))
+        ttk.Label(panel, text="F: fullscreen   V: VSync   ↑ / ↓: volume   M: mute   Right Ctrl: KVM grab   Q: quit", style="Muted.TLabel").pack(anchor="w")
+        actions = ttk.Frame(panel)
+        actions.pack(fill="x", pady=(20, 12))
+        self.start = ttk.Button(actions, text="Open live view  →", style="Go.TButton", command=self.launch)
+        self.start.pack(side="left")
+        self.demo = ttk.Button(actions, text="Try demo", command=lambda: self.launch(True))
+        self.demo.pack(side="left", padx=10)
+        self.status = tk.StringVar(value="Looking for capture devices…")
+        ttk.Label(panel, textvariable=self.status, style="Muted.TLabel", wraplength=610).pack(anchor="w", fill="x")
+        self.scan()
+        root.after(100, self.tick)
+        root.protocol("WM_DELETE_WINDOW", self.close)
+
+    def scan(self):
+        self.scan_id += 1
+        scan_id = self.scan_id
+        self.refresh.configure(state="disabled")
+        self.start.configure(state="disabled")
+        self.status.set("Looking for capture devices…")
+
+        def worker():
+            try:
+                result = subprocess.run([str(BINARY), "--probe"], capture_output=True, text=True, timeout=10)
+                if result.returncode:
+                    raise RuntimeError(result.stderr.strip())
+                self.messages.put(("scan", (scan_id, json.loads(result.stdout))))
+            except Exception as exc:
+                self.messages.put(("scan_error", (scan_id, str(exc))))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def volume_changed(self, _value=None):
+        self.volume_label.set(f"Volume {round(self.volume.get())}%")
+        self.audio_changed()
+
+    def audio_changed(self):
+        if not self.updating_audio:
+            self.audio_pending = True
+
+    def send_audio(self):
+        if not self.audio_pending or self.process is None:
+            return
+        data = f"volume {round(self.volume.get())}\nmute {int(self.muted.get())}\n".encode()
+        try:
+            # One atomic, nonblocking pipe write keeps a stalled viewer from freezing Tk.
+            os.write(self.process.stdin.fileno(), data)
+            self.audio_pending = False
+        except BlockingIOError:
+            pass
+        except (BrokenPipeError, OSError, ValueError):
+            self.audio_pending = False
+
+    def select_device(self, _event=None):
+        i = self.device.current()
+        if i < 0 or i >= len(self.devices):
+            return
+        device = self.devices[i]
+        labels = []
+        for m in device["modes"]:
+            recommended = "  · recommended" if m["index"] == device["recommended"] else ""
+            labels.append(f'{m["width"]} × {m["height"]}  /  {m["fps"]:g} fps  /  {m["format"]}{recommended}')
+        self.mode["values"] = labels
+        if labels:
+            self.mode.current(max(0, device["recommended"]))
+            self.start.configure(state="normal" if self.process is None else "disabled")
+            self.status.set("Ready. Higher frame rates usually give a more responsive view.")
+        else:
+            self.mode.set("")
+            self.start.configure(state="disabled")
+            self.status.set("This device offers no supported YUYV, UYVY, NV12 or MJPEG modes.")
+
+    def launch(self, demo=False):
+        if self.process is not None:
+            return
+        args = [str(BINARY)]
+        if demo:
+            args.append("--demo")
+        else:
+            i, m = self.device.current(), self.mode.current()
+            if i < 0 or m < 0:
+                return
+            args += ["--device", self.devices[i]["path"], "--mode", str(self.devices[i]["modes"][m]["index"])]
+        if self.fullscreen.get():
+            args.append("--fullscreen")
+        args += ["--volume", str(round(self.volume.get())), "--control-stdin"]
+        if self.muted.get():
+            args.append("--mute")
+        source = self.audio.current()
+        if demo or source == 1:
+            args.append("--no-audio")
+        else:
+            if source >= 2:
+                args += ["--audio-device", self.audio.get()]
+            if self.audio_output.current() >= 1:
+                args += ["--audio-output", self.audio_output.get()]
+        kvm_target = self.kvm.get().strip()
+        if kvm_target and kvm_target.lower() != "off":
+            args += ["--kvm", kvm_target]
+            if self.kvm_abs.get():
+                args.append("--kvm-abs")
+        try:
+            self.process = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            os.set_blocking(self.process.stdin.fileno(), False)
+        except OSError as exc:
+            self.status.set(str(exc))
+            return
+        self.start.configure(state="disabled")
+        self.demo.configure(state="disabled")
+        self.refresh.configure(state="disabled")
+        self.audio.configure(state="disabled")
+        self.audio_output.configure(state="disabled")
+        self.kvm.configure(state="disabled")
+        self.audio_pending = False
+        self.status.set("Viewer running. Close its window to choose another mode.")
+        process = self.process
+
+        def wait():
+            # Drain stderr continuously so telemetry cannot block the capture loop.
+            tail = []
+            for line in process.stderr:
+                if line.startswith("LLMON_AUDIO "):
+                    parts = line.split()
+                    if len(parts) == 3:
+                        self.messages.put(("audio_state", (int(parts[1]), int(parts[2]))))
+                    continue
+                if line.startswith("Audio unavailable:"):
+                    self.messages.put(("audio_error", line.strip()))
+                elif line.startswith("open-ms2130") or line.startswith("MS2130 "):
+                    self.messages.put(("tune_info", line.strip()))
+                    sys.stderr.write(line)
+                    sys.stderr.flush()
+                tail.append(line.strip())
+                tail = tail[-8:]
+            process.stderr.close()
+            code = process.wait()
+            process.stdin.close()
+            self.messages.put(("exit", (code, tail)))
+
+        threading.Thread(target=wait, daemon=True).start()
+
+    def tick(self):
+        try:
+            while True:
+                kind, value = self.messages.get_nowait()
+                if kind in ("scan", "scan_error"):
+                    scan_id, value = value
+                    if scan_id != self.scan_id:
+                        continue
+                    self.refresh.configure(state="normal")
+                    if kind == "scan_error":
+                        self.status.set("Device scan failed: " + value)
+                        continue
+                    previous_audio = self.audio.get()
+                    self.audio["values"] = ["Automatic · match capture card", "Off", *value.get("audio_devices", [])]
+                    if previous_audio in self.audio["values"]:
+                        self.audio.set(previous_audio)
+                    else:
+                        self.audio.current(0)
+                    previous_output = self.audio_output.get()
+                    self.audio_output["values"] = ["System default", *value.get("audio_output_devices", [])]
+                    if previous_output in self.audio_output["values"]:
+                        self.audio_output.set(previous_output)
+                    else:
+                        self.audio_output.current(0)
+                    previous_kvm = self.kvm.get()
+                    serial_opts = [f"serial://{p}@9600" for p in value.get("serial_devices", [])]
+                    self.kvm["values"] = ["Off", *serial_opts]
+                    if previous_kvm:
+                        self.kvm.set(previous_kvm)
+                    else:
+                        self.kvm.set("Off")
+                    value = value["devices"]
+                    self.devices = value
+                    self.device["values"] = [f'{d["name"]}  ·  {d["path"]}' for d in value]
+                    if value:
+                        preferred = next((i for i, d in enumerate(value) if any(s in d["name"].lower() for s in ("ms2130", "hdmi", "capture", "uhd"))), 0)
+                        self.device.current(preferred)
+                        self.select_device()
+                    else:
+                        self.device.set("")
+                        self.mode.set("")
+                        self.mode["values"] = []
+                        self.status.set("No accessible capture device. Check USB, close other capture apps, and ensure your user can access /dev/video*. You can still try the demo.")
+                elif kind == "exit":
+                    code, tail = value
+                    self.process = None
+                    self.demo.configure(state="normal")
+                    self.refresh.configure(state="normal")
+                    self.audio.configure(state="readonly")
+                    self.audio_output.configure(state="readonly")
+                    self.kvm.configure(state="normal")
+                    self.select_device()
+                    self.status.set("Viewer closed. Ready to reconnect." if code == 0 else next((s for s in reversed(tail) if s.startswith("LLMon:")), "Viewer exited: " + " ".join(tail[-2:])))
+                elif kind == "audio_state":
+                    # Do not replace a slider adjustment still waiting to be sent.
+                    if not self.audio_pending:
+                        self.updating_audio = True
+                        self.volume.set(value[0])
+                        self.volume_label.set(f"Volume {value[0]}%")
+                        self.muted.set(bool(value[1]))
+                        self.updating_audio = False
+                elif kind == "audio_error":
+                    self.status.set(value + " Video continues; close the viewer to choose another audio input.")
+                elif kind == "tune_info":
+                    self.status.set(value)
+        except queue.Empty:
+            pass
+        self.send_audio()
+        if self.closing:
+            if self.process is None:
+                self.root.destroy()
+                return
+        self.root.after(100, self.tick)
+
+    def close(self):
+        if self.closing:
+            return
+        self.closing = True
+        if self.process is not None:
+            process = self.process
+            process.terminate()
+            def force_close():
+                if process.poll() is None:
+                    process.kill()
+            self.root.after(1500, force_close)
+        else:
+            self.root.destroy()
+
+
+if __name__ == "__main__":
+    Launcher(tk.Tk()).root.mainloop()
