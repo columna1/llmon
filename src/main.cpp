@@ -343,6 +343,7 @@ struct Viewer {
             size_t need=size_t(pitch)*p.height;
             if(f==SDL_PIXELFORMAT_NV12) need+=size_t(pitch)*((p.height+1)/2);
             if(size<need) return false;
+            SDL_SetYUVConversionMode(SDL_YUV_CONVERSION_BT601);
             ensure_texture(p.width,p.height,f);
             int r=f==SDL_PIXELFORMAT_NV12 ? SDL_UpdateNVTexture(texture,nullptr,data,pitch,data+size_t(pitch)*p.height,pitch) : SDL_UpdateTexture(texture,nullptr,data,pitch);
             require(r==0,std::string("Upload video: ")+SDL_GetError()); return true;
@@ -361,16 +362,17 @@ struct Viewer {
         if(avcodec_send_packet(codec,packet)<0 || avcodec_receive_frame(codec,frame)<0) return false;
         AVFrame *src=frame;
         if(frame->format!=AV_PIX_FMT_YUV420P && frame->format!=AV_PIX_FMT_YUVJ420P) {
-            if(converted->width!=frame->width || converted->height!=frame->height) {
-                av_frame_unref(converted); converted->format=AV_PIX_FMT_YUV420P;
+            AVPixelFormat dst_fmt=(frame->format==AV_PIX_FMT_YUVJ422P || frame->format==AV_PIX_FMT_YUVJ444P) ? AV_PIX_FMT_YUVJ420P : AV_PIX_FMT_YUV420P;
+            if(converted->width!=frame->width || converted->height!=frame->height || converted->format!=dst_fmt) {
+                av_frame_unref(converted); converted->format=dst_fmt;
                 converted->width=frame->width; converted->height=frame->height;
                 require(av_frame_get_buffer(converted,32)==0,"Allocate converted frame");
             }
-            sws=sws_getCachedContext(sws,frame->width,frame->height,static_cast<AVPixelFormat>(frame->format),frame->width,frame->height,AV_PIX_FMT_YUV420P,SWS_FAST_BILINEAR,nullptr,nullptr,nullptr);
+            sws=sws_getCachedContext(sws,frame->width,frame->height,static_cast<AVPixelFormat>(frame->format),frame->width,frame->height,dst_fmt,SWS_FAST_BILINEAR,nullptr,nullptr,nullptr);
             require(sws,"Create color converter");
             sws_scale(sws,frame->data,frame->linesize,0,frame->height,converted->data,converted->linesize); src=converted;
         }
-        SDL_SetYUVConversionMode(frame->color_range==AVCOL_RANGE_JPEG || frame->format==AV_PIX_FMT_YUVJ420P || frame->format==AV_PIX_FMT_YUVJ422P ? SDL_YUV_CONVERSION_JPEG : frame->colorspace==AVCOL_SPC_BT709 ? SDL_YUV_CONVERSION_BT709 : SDL_YUV_CONVERSION_BT601);
+        SDL_SetYUVConversionMode(SDL_YUV_CONVERSION_BT601);
         ensure_texture(src->width,src->height,SDL_PIXELFORMAT_IYUV);
         require(SDL_UpdateYUVTexture(texture,nullptr,src->data[0],src->linesize[0],src->data[1],src->linesize[1],src->data[2],src->linesize[2])==0,SDL_GetError());
         return true;
@@ -390,7 +392,7 @@ static void help() {
         "             [--demo] [--frames COUNT] [--probe] [--help]\n"
         "             [--audio-device NAME] [--audio-output NAME] [--volume 0..100] [--no-audio] [--mute]\n"
         "             [--kvm TARGET] [--kvm-abs] [--kvm-grab] [--no-ms2130-tune]\n"
-        "F / double click: fullscreen   V: VSync   Esc / Q: quit\n"
+        "F / double click: fullscreen   V: VSync   P: pillarbox/stretch   Esc / Q: quit\n"
         "Up / Down / mouse wheel: volume   M: mute\n"
         "KVM: --kvm udp://HOST[:5909] or --kvm serial:///dev/ttyUSB0[@9600]\n"
         "     Right Ctrl (or Ctrl+Alt+G): grab / release keyboard & mouse\n"
@@ -567,6 +569,16 @@ int main(int argc,char **argv) {
                     if(k==SDLK_f) view.toggle_fullscreen();
                     if(k==SDLK_v) view.set_vsync(!view.vsync);
                     if(k==SDLK_m) audio.set_muted(!audio.ring.muted.load());
+                    if(k==SDLK_p && !demo && !reconnecting && cap.fd>=0) {
+                        v4l2_control ctrl{};
+                        ctrl.id=V4L2_CID_BACKLIGHT_COMPENSATION;
+                        if(ioctl(cap.fd,VIDIOC_G_CTRL,&ctrl)==0) {
+                            ctrl.value=ctrl.value ? 0 : 1;
+                            if(ioctl(cap.fd,VIDIOC_S_CTRL,&ctrl)==0) {
+                                std::cerr << "open-ms2130: aspect " << (ctrl.value ? "pillarbox" : "stretch") << '\n';
+                            }
+                        }
+                    }
                 }
                 if(e.type==SDL_MOUSEBUTTONDOWN && e.button.clicks==2) view.toggle_fullscreen();
                 else if(kvm && e.type==SDL_MOUSEBUTTONDOWN && e.button.button==SDL_BUTTON_LEFT && e.button.clicks==1) set_kvm_grab(true);
@@ -666,7 +678,7 @@ int main(int argc,char **argv) {
                 if(age_valid) s << "capture age " << age+work << " ms | ";
                 s << "app " << work << " ms | skipped " << dropped << " | bad " << bad << " | VSync " << (view.vsync ? "on" : "off") << " | " << audio.status();
                 if(kvm) s << (kvm_grabbed ? " | KVM GRABBED (Right Ctrl)" : " | KVM ready (Right Ctrl)");
-                else s << " | Up/Down volume / M mute / F full / Q quit";
+                else s << " | Up/Down vol / M mute / P aspect / F full / Q quit";
                 SDL_SetWindowTitle(view.window,s.str().c_str());
                 std::cerr << s.str() << '\n'; count=0; last_stats=t;
             }
