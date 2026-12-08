@@ -137,6 +137,193 @@ static void dump_range(const char *label, uint16_t start, uint16_t len) {
     }
 }
 
+/* open-ms2130 debug ops (firmware >= watchdog-v2): 0xD5 = DWC3 core register,
+ * 0xD9 = DWC3 SRAM word. Response: [op, hi, lo, b0, b1, b2, b3]. */
+static int ms_read_dwc3(uint8_t op, uint16_t addr, uint32_t *val) {
+    uint8_t cmd[8] = { op, (uint8_t)(addr >> 8), (uint8_t)(addr & 0xff) };
+    uint8_t resp[8] = {0};
+    int r = hid_set(cmd, sizeof(cmd));
+    if (r < 0) { fprintf(stderr, "hid_set err: %s\n", libusb_strerror(r)); return r; }
+    r = hid_get(resp, sizeof(resp));
+    if (r < 0) { fprintf(stderr, "hid_get err: %s\n", libusb_strerror(r)); return r; }
+    if (resp[0] != op || resp[1] != cmd[1] || resp[2] != cmd[2]) {
+        fprintf(stderr, "op 0x%02X not supported by this firmware (needs open-ms2130 debug ops)\n", op);
+        return -1;
+    }
+    *val = (uint32_t)resp[3] | ((uint32_t)resp[4] << 8) | ((uint32_t)resp[5] << 16) | ((uint32_t)resp[6] << 24);
+    return 0;
+}
+
+static void dump_dwc3(uint8_t op, uint16_t start, uint16_t len) {
+    printf("\n=== DWC3 %s (0x%04X..0x%04X) ===\n", op == 0xD5 ? "reg" : "SRAM",
+           start, (uint16_t)(start + len - 1));
+    for (uint16_t off = 0; off < len; off += 16) {
+        printf("  %04X:", (uint16_t)(start + off));
+        for (uint16_t j = 0; j < 16 && off + j < len; j += 4) {
+            uint32_t v = 0;
+            if (ms_read_dwc3(op, (uint16_t)(start + off + j), &v) < 0) { printf(" ????????"); continue; }
+            printf(" %08x", v);
+        }
+        printf("\n");
+    }
+}
+
+static void print_trb_ring(const char *name, uint16_t base) {
+    static const char *ctl_names[] = { "?", "NORMAL", "CTL_SETUP", "CTL_STS2", "CTL_STS3",
+                                       "CTL_DATA", "ISOC_FIRST", "ISOC", "LINK" };
+    printf("\n=== %s TRB ring @ SRAM 0x%04X ===\n", name, base);
+    for (int i = 0; i < 3; i++) {
+        uint32_t w[4] = {0};
+        for (int k = 0; k < 4; k++) ms_read_dwc3(0xD9, (uint16_t)(base + i * 16 + k * 4), &w[k]);
+        unsigned trbctl = (w[3] >> 4) & 0x3f;
+        printf("  TRB%d: bp=0x%08x size=%u sts=%u ctl=0x%08x [%s%s%s%s%s %s]\n", i, w[0],
+               (unsigned)(w[2] & 0xffffff), (unsigned)(w[2] >> 28), w[3],
+               (w[3] & 1) ? "HWO " : "", (w[3] & 2) ? "LST " : "", (w[3] & 4) ? "CHN " : "",
+               (w[3] & 8) ? "CSP " : "", (w[3] & 0x800) ? "IOC " : "",
+               trbctl < 9 ? ctl_names[trbctl] : "?");
+    }
+}
+
+static void print_ep_state(unsigned phys) {
+    uint32_t cmd = 0, p0 = 0, p1 = 0, p2 = 0;
+    uint16_t b = (uint16_t)(0xC800 + phys * 16);
+    ms_read_dwc3(0xD5, (uint16_t)(b + 0x0), &p2);
+    ms_read_dwc3(0xD5, (uint16_t)(b + 0x4), &p1);
+    ms_read_dwc3(0xD5, (uint16_t)(b + 0x8), &p0);
+    ms_read_dwc3(0xD5, (uint16_t)(b + 0xC), &cmd);
+    printf("  EP%u DEPCMD=0x%08x (CmdAct=%u CmdStatus=%u XferRscIdx/param=%u cmd=%u) PAR0=0x%08x PAR1=0x%08x PAR2=0x%08x\n",
+           phys, cmd, (unsigned)((cmd >> 10) & 1), (unsigned)((cmd >> 12) & 0xf),
+           (unsigned)((cmd >> 16) & 0x7f), (unsigned)(cmd & 0xf), p0, p1, p2);
+}
+
+/* Resolve a firmware XDATA symbol from an open-ms2130 build dir: globals from
+ * open_ms2130.map, file-local statics from the per-module .rst listings. */
+/* Read CODE memory (0xDC op) and compare with an Intel HEX image. */
+static int ms_read_code5(uint16_t addr, uint8_t out[5]) {
+    uint8_t cmd[8] = { 0xDC, (uint8_t)(addr >> 8), (uint8_t)(addr & 0xff) };
+    uint8_t resp[8] = {0};
+    if (hid_set(cmd, sizeof(cmd)) < 0 || hid_get(resp, sizeof(resp)) < 0) return -1;
+    if (resp[0] != 0xDC || resp[1] != cmd[1] || resp[2] != cmd[2]) {
+        fprintf(stderr, "op 0xDC not supported by this firmware\n");
+        return -1;
+    }
+    memcpy(out, resp + 3, 5);
+    return 0;
+}
+
+static void code_verify(const char *ihx, uint16_t start, uint16_t end) {
+    static int16_t img[0x10000];
+    char line[600];
+    FILE *f = fopen(ihx, "r");
+    if (!f) { perror(ihx); return; }
+    for (int i = 0; i < 0x10000; i++) img[i] = -1;
+    while (fgets(line, sizeof line, f)) {
+        unsigned n, a, t, v;
+        if (sscanf(line, ":%2x%4x%2x", &n, &a, &t) != 3 || t != 0) continue;
+        for (unsigned i = 0; i < n; i++) {
+            sscanf(line + 9 + 2 * i, "%2x", &v);
+            img[(a + i) & 0xffff] = (int16_t)v;
+        }
+    }
+    fclose(f);
+    unsigned bad = 0, first_bad = 0x10000, last_good = 0, checked = 0;
+    for (uint32_t a = start; a < end; a += 5) {
+        uint8_t b[5];
+        if (ms_read_code5((uint16_t)a, b) < 0) return;
+        for (unsigned i = 0; i < 5 && a + i < end; i++) {
+            int16_t want = img[a + i];
+            if (want < 0) continue;
+            checked++;
+            if (b[i] != (uint8_t)want) {
+                if (bad < 8) printf("  mismatch @%04X: code=%02x image=%02x\n", (unsigned)(a + i), b[i], want);
+                if (a + i < first_bad) first_bad = a + i;
+                bad++;
+            } else {
+                last_good = a + i;
+            }
+        }
+    }
+    printf("checked %u bytes in 0x%04X..0x%04X: %u mismatches", checked, start, end - 1, bad);
+    if (bad) printf(" (first at 0x%04X, last matching byte 0x%04X)", first_bad, last_good);
+    printf("\n");
+}
+
+static int sym_lookup(const char *dir, const char *sym, uint16_t *addr) {
+    static const char *files[] = { "open_ms2130.map", "video.rst", "dwc3.rst", "uvc.rst",
+                                   "hdmirx.rst", "usb_hid.rst", "audio.rst", "nosig.rst" };
+    char path[1024], line[512], want[160];
+    snprintf(want, sizeof want, "%s:", sym);
+    for (unsigned i = 0; i < sizeof files / sizeof files[0]; i++) {
+        snprintf(path, sizeof path, "%s/%s", dir, files[i]);
+        FILE *f = fopen(path, "r");
+        if (!f) continue;
+        while (fgets(line, sizeof line, f)) {
+            char kind[4], name[160];
+            unsigned a, ln;
+            if (i == 0) {
+                if (sscanf(line, " %3[A-Z]: %x %159s", kind, &a, name) == 3 && strcmp(name, sym) == 0) {
+                    fclose(f); *addr = (uint16_t)a; return 0;
+                }
+            } else if (sscanf(line, " %x %u %159s", &a, &ln, name) == 3 && strcmp(name, want) == 0 &&
+                       a >= 0x1000 && a < 0x2000) {
+                fclose(f); *addr = (uint16_t)a; return 0;
+            }
+        }
+        fclose(f);
+    }
+    return -1;
+}
+
+static void usb_state(void) {
+    uint32_t dsts = 0, dalepena = 0, gevcnt = 0, dctl = 0;
+    printf("\n=== DWC3 device state ===\n");
+    if (ms_read_dwc3(0xD5, 0xC704, &dctl) < 0) return;
+    ms_read_dwc3(0xD5, 0xC70C, &dsts);
+    ms_read_dwc3(0xD5, 0xC720, &dalepena);
+    ms_read_dwc3(0xD5, 0xC40C, &gevcnt);
+    printf("  DCTL=0x%08x DSTS=0x%08x (speed=%u uframe=0x%04x) DALEPENA=0x%08x GEVNTCOUNT0=%u\n",
+           dctl, dsts, (unsigned)(dsts & 7), (unsigned)((dsts >> 3) & 0x3fff), dalepena,
+           (unsigned)(gevcnt & 0xffff));
+    print_ep_state(5);
+    print_ep_state(7);
+    print_trb_ring("EP7 video bulk", 0xF830);
+    print_trb_ring("EP5 audio isoch", 0xF860);
+}
+
+static void vid_state(const char *dir) {
+    uint8_t r[0x1c];
+    for (int i = 0; i < 0x1c; i++) ms_read_reg((uint16_t)(0xF120 + i), &r[i]);
+    printf("\n=== 0xF120 video packetizer ===\n");
+    printf("  F120 ctrl=0x%02x (%s)  F12A mode=0x%02x  F130 status=0x%02x\n", r[0],
+           r[0] == 0x89 ? "RUN" : r[0] == 0x80 ? "STOP" : "?", r[0x0a], r[0x10]);
+    printf("  F134 fill=0x%04x  F136=0x%04x  F138 clk=0x%08x\n",
+           r[0x14] | (r[0x15] << 8), r[0x16] | (r[0x17] << 8),
+           (unsigned)(r[0x18] | (r[0x19] << 8) | (r[0x1a] << 16) | ((uint32_t)r[0x1b] << 24)));
+    if (r[0] == 0x89 && r[0x10] == 0 && (r[0x14] | (r[0x15] << 8)) == 0x000c)
+        printf("  !! looks like 'no frame start' stall (status=0, fill stuck at UVC header)\n");
+    if (dir) {
+        static const char *syms[] = { "_video_streaming", "_wd_dbg_pulse_cnt", "_wd_dbg_rearm_cnt",
+                                      "_wd_dbg_vsync_cnt", "_bulk_xfer_active", "_bulk_ep_ending",
+                                      "_hdmi_locked", "_stream_active", "_wd_recover_phase",
+                                      "_ep7_start_pending", "_dwc3_dbg_cmd_timeouts", "_dwc3_dbg_to_ep",
+                                      "_dwc3_dbg_to_cmd", "_dwc3_dbg_max_ep", "_dwc3_dbg_max_cmd",
+                                      "_dwc3_dbg_max_polls", "_vid_dbg_start_trb", "_vid_dbg_start_cnt", "_aud_dbg_end_timeouts", "_audio_streaming" };
+        printf("\n=== firmware vars (from %s; must match the flashed build) ===\n", dir);
+        for (unsigned i = 0; i < sizeof syms / sizeof syms[0]; i++) {
+            uint16_t a; uint8_t v = 0;
+            if (sym_lookup(dir, syms[i], &a) < 0) { printf("  %-22s (not in map)\n", syms[i] + 1); continue; }
+            ms_read_reg(a, &v);
+            if (strcmp(syms[i], "_dwc3_dbg_max_polls") == 0) {
+                uint8_t hi = 0;
+                ms_read_reg((uint16_t)(a + 1), &hi);
+                printf("  %-22s @%04X = %u\n", syms[i] + 1, a, v | (hi << 8));
+            } else {
+                printf("  %-22s @%04X = %u (0x%02x)\n", syms[i] + 1, a, v, v);
+            }
+        }
+    }
+}
+
 static void decode_timing(const char *name, uint16_t base) {
     uint8_t b[21] = {0};
     for (int i = 0; i < 21; i++) {
@@ -192,7 +379,14 @@ static void usage(const char *prog) {
         "  dump <addr_hex> <len_hex>      Dump XDATA register range\n"
         "  read <addr_hex>                Read single XDATA register\n"
         "  write <addr_hex> <val_hex>     Write single XDATA register\n"
-        "  mod <addr_hex> <mask> <val>    Read-modify-write register\n",
+        "  mod <addr_hex> <mask> <val>    Read-modify-write register\n"
+        "open-ms2130 debug firmware only:\n"
+        "  dwc3reg <addr_hex> <len_hex>   Dump DWC3 core registers (32-bit words)\n"
+        "  dwc3mem <addr_hex> <len_hex>   Dump DWC3 SRAM (TRBs 0xF830/0xF860, events 0xFA00)\n"
+        "  usbstate                       DSTS, EP5/EP7 DEPCMD and TRB rings, decoded\n"
+        "  codeverify <ihx> [start] [end] Compare live CODE memory with an .ihx (hex addrs)\n"
+        "  vidstat [fw_build_dir]         0xF120 packetizer state (+ watchdog vars, e.g.\n"
+        "                                 ~/projects/open-ms2130/build)\n",
         prog);
 }
 
@@ -283,6 +477,18 @@ int main(int argc, char **argv) {
         ms_read_reg(addr, &cur);
         printf("0x%04X: 0x%02X -> mod(mask=0x%02X,val=0x%02X)=0x%02X -> readback 0x%02X\n",
                addr, old, mask, val, nval, cur);
+    } else if ((strcmp(cmd, "dwc3reg") == 0 || strcmp(cmd, "dwc3mem") == 0) && argi + 2 < argc) {
+        uint16_t addr = (uint16_t)(strtoul(argv[argi+1], NULL, 16) & ~3u);
+        uint16_t len  = (uint16_t)strtoul(argv[argi+2], NULL, 16);
+        dump_dwc3(strcmp(cmd, "dwc3reg") == 0 ? 0xD5 : 0xD9, addr, len);
+    } else if (strcmp(cmd, "codeverify") == 0 && argi + 1 < argc) {
+        uint16_t st = argi + 2 < argc ? (uint16_t)strtoul(argv[argi+2], NULL, 16) : 0;
+        uint32_t en = argi + 3 < argc ? strtoul(argv[argi+3], NULL, 16) : 0x10000;
+        code_verify(argv[argi+1], st, en);
+    } else if (strcmp(cmd, "usbstate") == 0) {
+        usb_state();
+    } else if (strcmp(cmd, "vidstat") == 0) {
+        vid_state(argi + 1 < argc ? argv[argi+1] : NULL);
     } else {
         usage(argv[0]);
         ret = 1;
