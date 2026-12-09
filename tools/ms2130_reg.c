@@ -358,7 +358,8 @@ static void vid_state(const char *dir) {
                                       "_dwc3_dbg_to_cmd", "_dwc3_dbg_max_ep", "_dwc3_dbg_max_cmd",
                                       "_dwc3_dbg_max_polls", "_vid_dbg_start_trb", "_vid_dbg_start_cnt", "_aud_dbg_end_timeouts", "_audio_streaming",
                                       "_settings_dbg_state", "_settings_dbg_next_slot", "_settings_dbg_erases",
-                                      "_settings_dbg_write_errs" };
+                                      "_settings_dbg_write_errs", "_hdmi_dbg_avi_q", "_hdmi_dbg_avi_vic",
+                                      "_vid_dbg_flushes", "_vid_dbg_flush_ms" };
         printf("\n=== firmware vars (from %s; must match the flashed build) ===\n", dir);
         build_check(dir);
         for (unsigned i = 0; i < sizeof syms / sizeof syms[0]; i++) {
