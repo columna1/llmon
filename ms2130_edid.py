@@ -96,8 +96,8 @@ class EdidConfig:
     ycbcr: bool = True       # advertise YCbCr 4:4:4 and 4:2:2 input
     width_mm: int = 600
     height_mm: int = 340
-    hdr: bool = False        # BT.2020 Colorimetry + HDR Static Metadata (SDR, PQ, HLG). Never deep colour:
-                             # the MS2130 garbles 10/12-bit input, so HDR arrives as 8-bit / 4:2:2
+    hdr: bool = False        # BT.2020 Colorimetry + HDR Static Metadata (SDR, PQ, HLG). Never deep colour: the
+                             # firmware decodes 10/12-bit, but the output is 8-bit, so it only costs TMDS clock
 
     def copy(self):
         return EdidConfig(self.name, self.serial, self.preferred, set(self.modes), set(self.audio_rates),
@@ -328,7 +328,7 @@ def parse(e):
                 cfg.hdr = True
             elif tag == 3 and n >= 3 and bytes(body[:3]) == b"\x03\x0c\x00":   # HDMI VSDB
                 if n >= 6 and body[5] & 0x70:
-                    notes.append("Deep colour (10/12-bit) dropped: the MS2130 shows 10/12-bit input garbled")
+                    notes.append("Deep colour (10/12-bit) dropped: the capture is 8-bit, so it only raises the link clock")
                 # byte 8 (body[7]) bit 5 = HDMI_Video_present, then 3D flags, VIC/3D lengths, VICs
                 # (only when no latency fields precede them, as build() writes it)
                 hlen = body[9] >> 5 if n >= 10 and body[7] & 0x20 and not body[7] & 0xC0 else 0

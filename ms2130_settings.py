@@ -90,7 +90,8 @@ class Stick:
         if pg[12]:
             s.update(store=pg[12][0], store_slots=le(pg[12], 1, 2))
         if pg[13] and s["proto"] >= 7:
-            s.update(avi_q=pg[13][0], avi_vic=pg[13][1], rgb_full=pg[13][2] & 1)
+            s.update(avi_q=pg[13][0], avi_vic=pg[13][1], rgb_full=pg[13][2] & 1,
+                     bpc=pg[13][3] if s["proto"] >= 13 and pg[13][3] else 8)
         if pg[14] and s["proto"] >= 8:
             s.update(volume=int.from_bytes(pg[14][0:2], "little", signed=True) / 256, aud_health=pg[14][3],
                      aud_recovers=pg[14][4])
@@ -156,7 +157,8 @@ def describe(s):
                 "CE timing" if s["avi_vic"] > 1 else "IT timing")
             cs = f"RGB {'full' if s['rgb_full'] else 'limited'} range ({why})"
         iw, ih = (s["raw_w"], s["raw_h"]) if not s["in_w"] and "raw_w" in s else (s["in_w"], s["in_h"])
-        rows.append(("HDMI input", f"{iw}×{ih} @ {fps:.3f} Hz, {cs}, TMDS {s['clk_raw'] * 375 / 64 / 1000:.2f} MHz"))
+        dc = f"{s['bpc']}-bit deep colour, " if s.get("bpc", 8) > 8 else ""
+        rows.append(("HDMI input", f"{iw}×{ih} @ {fps:.3f} Hz, {cs}, {dc}TMDS {s['clk_raw'] * 375 / 64 / 1000:.2f} MHz"))
         if "in_state" in s:
             load = f", SDRAM load {s['sdram_load']} Mpx/s" if s["sdram_load"] else ""
             st = s["in_state"]
@@ -441,7 +443,7 @@ class SettingsWindow(tk.Toplevel):
         ttk.Checkbutton(form, text="Offer HDR (PQ / HLG, BT.2020) for HDR sources and splitters; no tone mapping",
                         variable=self.v_hdr, command=self._form_changed).pack(anchor="w", pady=(4, 0))
         ttk.Label(form, text="Always set: 640×480 (required by HDMI) and selectable RGB range (the firmware reads "
-                             "the source's AVI range bits).\nAudio above 48 kHz and 10/12-bit deep colour aren't offered: the MS2130 can't capture them.",
+                             "the source's AVI range bits).\nNot offered: audio above 48 kHz (the MS2130 can't capture it) and 10/12-bit deep colour\n(captured, but the output is 8-bit, so it only raises the link clock).",
                   style="Muted.TLabel", wraplength=500, justify="left").pack(anchor="w", pady=(8, 0))
         for var in [self.v_name, self.v_serial]:
             var.trace_add("write", lambda *_: self._form_changed())
