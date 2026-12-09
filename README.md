@@ -41,6 +41,7 @@ Mode indices come from `--probe` and may change if device capabilities change. T
 | V | Toggle VSync (off by default) |
 | Up / Down, + / −, mouse wheel | Adjust playback volume by 5% |
 | M | Toggle mute |
+| L | open-ms2130 only: toggle the stick's FRC between low-latency single-buffer (default while LLMon runs) and tear-free double-buffer (+1 frame). LLMon restores the previous mode on exit. The title bar shows `LOW LATENCY` or `TEAR-FREE`. |
 | Q or Esc | Close viewer |
 
 The window preserves aspect ratio. Its title displays measured presentation rate, time spent uploading/decoding and submitting the most recent frame (`app`), cumulative skipped/bad frames, and VSync state. If the driver provides a monotonic timestamp, `capture age` includes the time from that timestamp through the render submission. These numbers **do not measure HDMI source-to-screen latency** or the monitor's scanout. The app reports a stalled stream after two seconds, and if the capture device transiently disconnects/resets on USB, the viewer stays open and automatically reconnects video and audio in the same mode.

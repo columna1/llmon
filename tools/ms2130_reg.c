@@ -290,6 +290,55 @@ static void usb_state(void) {
     print_trb_ring("EP5 audio isoch", 0xF860);
 }
 
+/* Live status page via open-ms2130 op 0xA1; returns -1 on firmware without it. */
+static int ms_read_status_page(uint8_t page, uint8_t d[6]) {
+    uint8_t cmd[8] = { 0xA1, page };
+    uint8_t resp[8] = {0};
+    if (hid_set(cmd, sizeof(cmd)) < 0 || hid_get(resp, sizeof(resp)) < 0) return -1;
+    if (resp[0] != 0xA1 || resp[1] != page) return -1;
+    memcpy(d, resp + 2, 6);
+    return 0;
+}
+
+/* Compare the flashed firmware's git build ID (status pages 4 + 11, protocol >= 4) with
+ * <dir>/fw_version.h written by open-ms2130's tools/gen_version.py. Returns 1 on a match. */
+static int build_check(const char *dir) {
+    char path[1024], line[256];
+    unsigned long hash = 0;
+    unsigned count = 0, dirty = 0, valid = 0, have = 0;
+    uint8_t info[6], b[6];
+    snprintf(path, sizeof path, "%s/fw_version.h", dir);
+    FILE *f = fopen(path, "r");
+    if (f) {
+        while (fgets(line, sizeof line, f)) {
+            if (sscanf(line, "#define FW_GIT_HASH %lx", &hash) == 1) have |= 1;
+            else if (sscanf(line, "#define FW_GIT_COUNT %u", &count) == 1) have |= 2;
+            else if (sscanf(line, "#define FW_GIT_DIRTY %u", &dirty) == 1) have |= 4;
+            else if (sscanf(line, "#define FW_GIT_VALID %u", &valid) == 1) have |= 8;
+        }
+        fclose(f);
+    }
+    if (ms_read_status_page(4, info) < 0 || info[0] < 4 || ms_read_status_page(11, b) < 0) {
+        printf("  build ID: flashed firmware predates build IDs (status protocol < 4); cannot verify %s\n", dir);
+        return 0;
+    }
+    uint32_t live_hash = (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+    unsigned live_count = b[4] | (b[5] << 8), live_dirty = info[4] & 1, live_valid = (info[4] >> 1) & 1;
+    printf("  flashed : git %08x #%u%s%s\n", live_hash, live_count, live_dirty ? " dirty" : "",
+           live_valid ? "" : " (no git ID)");
+    if (have != 15) {
+        printf("  build   : %s missing or unreadable\n", path);
+        return 0;
+    }
+    printf("  build   : git %08lx #%u%s%s\n", hash, count, dirty ? " dirty" : "", valid ? "" : " (no git ID)");
+    int match = live_valid && valid && live_hash == hash && live_count == count && live_dirty == dirty;
+    if (!match)
+        printf("  !! build ID MISMATCH: symbol addresses below are probably wrong for the flashed image\n");
+    else if (dirty)
+        printf("  ID matches, but both are dirty builds; run `codeverify %s/open_ms2130.ihx` to be sure\n", dir);
+    return match;
+}
+
 static void vid_state(const char *dir) {
     uint8_t r[0x1c];
     for (int i = 0; i < 0x1c; i++) ms_read_reg((uint16_t)(0xF120 + i), &r[i]);
@@ -309,6 +358,7 @@ static void vid_state(const char *dir) {
                                       "_dwc3_dbg_to_cmd", "_dwc3_dbg_max_ep", "_dwc3_dbg_max_cmd",
                                       "_dwc3_dbg_max_polls", "_vid_dbg_start_trb", "_vid_dbg_start_cnt", "_aud_dbg_end_timeouts", "_audio_streaming" };
         printf("\n=== firmware vars (from %s; must match the flashed build) ===\n", dir);
+        build_check(dir);
         for (unsigned i = 0; i < sizeof syms / sizeof syms[0]; i++) {
             uint16_t a; uint8_t v = 0;
             if (sym_lookup(dir, syms[i], &a) < 0) { printf("  %-22s (not in map)\n", syms[i] + 1); continue; }

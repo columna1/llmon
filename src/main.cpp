@@ -483,11 +483,13 @@ int main(int argc,char **argv) {
         av_log_set_level(AV_LOG_ERROR);
         double start=now_ms(),last_stats=start,last_frame=start,last_demo=0,age=0,work=0,next_reconnect=0;
         unsigned count=0,total=0,dropped=0,bad=0; bool age_valid=false,waiting=false,reconnecting=false,ms2130_tuned=false;
+        int frc_restore=-1; // open-ms2130 FRC mode to put back on exit (-1 = nothing changed)
+        int frc_mode=-1;    // open-ms2130 FRC mode shown in the title (1 low-latency, 0 tear-free, -1 unknown)
         std::vector<uint8_t> pattern(640*360*2);
         auto begin_reconnect = [&](const std::string &reason) {
             std::cerr << "Capture lost (" << reason << "); reconnecting...\n";
             cap.stop();
-            ms2130_tuned=false;
+            ms2130_tuned=false; frc_mode=-1;
             if(audio_want && audio.active()) {
                 audio.close();
                 audio_needs_reconnect=true;
@@ -569,6 +571,14 @@ int main(int argc,char **argv) {
                     if(k==SDLK_f) view.toggle_fullscreen();
                     if(k==SDLK_v) view.set_vsync(!view.vsync);
                     if(k==SDLK_m) audio.set_muted(!audio.ring.muted.load());
+                    if(k==SDLK_l && !demo && !reconnecting) {
+                        std::string why;
+                        int cur=ms2130::set_low_latency(path,-1,&why);
+                        int now=cur>=0 ? ms2130::set_low_latency(path,cur ? 0 : 1,&why) : -1;
+                        if(now>=0) frc_mode=now;
+                        if(now<0) std::cerr << "open-ms2130: FRC mode toggle unavailable: " << why << '\n';
+                        else std::cerr << "open-ms2130: " << (now ? "low-latency single-buffer (can tear)" : "tear-free double-buffer (+1 frame)") << '\n';
+                    }
                     if(k==SDLK_p && !demo && !reconnecting && cap.fd>=0) {
                         v4l2_control ctrl{};
                         ctrl.id=V4L2_CID_BACKLIGHT_COMPENSATION;
@@ -664,7 +674,10 @@ int main(int argc,char **argv) {
                 ++count; ++total; last_frame=now_ms(); waiting=false;
                 if(!demo && ms2130_tune && !ms2130_tuned) {
                     ms2130_tuned=true;
-                    ms2130::tune_for_v4l2(path);
+                    int prev=-1;
+                    ms2130::tune_for_v4l2(path,&prev,&frc_mode);
+                    // After a reconnect the stick has rebooted to its default; keep the first-seen mode.
+                    if(prev>=0 && frc_restore<0) frc_restore=prev;
                 }
             }
             double t=now_ms();
@@ -676,13 +689,17 @@ int main(int argc,char **argv) {
                 std::ostringstream s;
                 s << "LLMon" << (demo ? " DEMO" : "") << " | " << view.tw << 'x' << view.th << " | " << std::fixed << std::setprecision(1) << count*1000./(t-last_stats) << " fps | ";
                 if(age_valid) s << "capture age " << age+work << " ms | ";
-                s << "app " << work << " ms | skipped " << dropped << " | bad " << bad << " | VSync " << (view.vsync ? "on" : "off") << " | " << audio.status();
+                s << "app " << work << " ms | skipped " << dropped << " | bad " << bad << " | VSync " << (view.vsync ? "on" : "off");
+                if(frc_mode>=0) s << " | " << (frc_mode ? "LOW LATENCY" : "TEAR-FREE");
+                s << " | " << audio.status();
                 if(kvm) s << (kvm_grabbed ? " | KVM GRABBED (Right Ctrl)" : " | KVM ready (Right Ctrl)");
-                else s << " | Up/Down vol / M mute / P aspect / F full / Q quit";
+                else s << " | Up/Down vol / M mute / P aspect / L latency / F full / Q quit";
                 SDL_SetWindowTitle(view.window,s.str().c_str());
                 std::cerr << s.str() << '\n'; count=0; last_stats=t;
             }
         }
+        if(frc_restore>=0 && !reconnecting && ms2130::set_low_latency(path,frc_restore)==frc_restore)
+            std::cerr << "open-ms2130: restored " << (frc_restore ? "low-latency" : "tear-free") << " FRC mode\n";
         std::cerr << "Presented " << total << " frames; skipped " << dropped << "; bad " << bad << '\n';
         return 0;
     } catch(const std::exception &e) { std::cerr << "LLMon: " << e.what() << '\n'; return 1; }
