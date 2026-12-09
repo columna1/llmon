@@ -384,6 +384,7 @@ static void usage(const char *prog) {
         "  dwc3reg <addr_hex> <len_hex>   Dump DWC3 core registers (32-bit words)\n"
         "  dwc3mem <addr_hex> <len_hex>   Dump DWC3 SRAM (TRBs 0xF830/0xF860, events 0xFA00)\n"
         "  usbstate                       DSTS, EP5/EP7 DEPCMD and TRB rings, decoded\n"
+        "  codedump <addr> <len> <out.bin> Save live CODE memory to a file (hex addr/len)\n"
         "  codeverify <ihx> [start] [end] Compare live CODE memory with an .ihx (hex addrs)\n"
         "  vidstat [fw_build_dir]         0xF120 packetizer state (+ watchdog vars, e.g.\n"
         "                                 ~/projects/open-ms2130/build)\n",
@@ -485,6 +486,17 @@ int main(int argc, char **argv) {
         uint16_t st = argi + 2 < argc ? (uint16_t)strtoul(argv[argi+2], NULL, 16) : 0;
         uint32_t en = argi + 3 < argc ? strtoul(argv[argi+3], NULL, 16) : 0x10000;
         code_verify(argv[argi+1], st, en);
+    } else if (strcmp(cmd, "codedump") == 0 && argi + 3 < argc) {
+        uint32_t a = strtoul(argv[argi+1], NULL, 16);
+        uint32_t end = a + strtoul(argv[argi+2], NULL, 16);
+        FILE *o = fopen(argv[argi+3], "wb");
+        if (!o) { perror(argv[argi+3]); ret = 1; }
+        for (; o && a < end && a < 0x10000; a += 5) {
+            uint8_t b[5];
+            if (ms_read_code5((uint16_t)a, b) < 0) { ret = 1; break; }
+            fwrite(b, 1, (end - a < 5) ? end - a : 5, o);
+        }
+        if (o) fclose(o);
     } else if (strcmp(cmd, "usbstate") == 0) {
         usb_state();
     } else if (strcmp(cmd, "vidstat") == 0) {
