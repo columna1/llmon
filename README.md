@@ -46,7 +46,17 @@ Mode indices come from `--probe` and may change if device capabilities change. T
 
 The window preserves aspect ratio. Its title displays measured presentation rate, time spent uploading/decoding and submitting the most recent frame (`app`), cumulative skipped/bad frames, and VSync state. If the driver provides a monotonic timestamp, `capture age` includes the time from that timestamp through the render submission. These numbers **do not measure HDMI source-to-screen latency** or the monitor's scanout. The app reports a stalled stream after two seconds, and if the capture device transiently disconnects/resets on USB, the viewer stays open and automatically reconnects video and audio in the same mode.
 
-If the capture device is on a USB 2.0 link (a USB 2.0 port, hub or cable), LLMon prints a warning and the title bar shows `USB 2.0 LINK`. A USB 2.0 link can't carry uncompressed 1080p or 720p, so the automatic choice falls back to MJPEG (open-ms2130 offers YUY2 640×480 and MJPEG up to 1080p60 there).
+If the capture device is on a USB 2.0 link (a USB 2.0 port, hub or cable), the launcher shows a warning under the device list, the viewer prints one, and the title bar shows `USB 2.0 LINK`. A USB 2.0 link can't carry uncompressed 1080p or 720p, so the automatic choice falls back to MJPEG (open-ms2130 offers YUY2 640×480 and MJPEG up to 1080p60 there).
+
+## open-ms2130 settings
+
+When the selected card runs the [open-ms2130](https://github.com/columna1/open-ms2130) firmware (USB product string `open-ms2130`), the launcher's **open-ms2130 settings…** button opens a window with three tabs. It works while the viewer runs.
+
+- **Status**: HDMI input mode, exact refresh rate and RGB range, HDMI audio rate, hot-plug state, UVC output, FRC mode, UAC state, EDID source, USB link speed and firmware build, refreshed every 1.5 s.
+- **Settings**: FRC buffer mode (low latency / tear-free), pillarbox or stretch, HDMI hot-plug policy (always connected / only while streaming) and USB 2.0 forcing. Each has a live value and a boot default saved in the stick's flash, plus **Reset all boot defaults**. Settings that the connected firmware doesn't support are greyed out.
+- **EDID**: an editor for the EDID the stick shows to the HDMI source. Start from a preset, the stick's live EDID or a `.bin` file (for example one dumped from your monitor). Then set the monitor name, the preferred mode, the offered modes (only timings the firmware can capture, 480p up to 4K30) and the audio rates. It writes the same structure as the firmware's built-in EDID: 640×480 and a selectable RGB range are always included. Each change is checked with `edid-decode --check` when it's installed, and the decode and hex dump are shown. An EDID from a file that the form can't represent is used byte for byte until you edit a field. **Apply to stick** loads it live and pulses hot-plug so the source renegotiates; **Apply and save for boot** also keeps it across replugs. **Built-in EDID** goes back to the firmware's own.
+
+The window talks to the stick through `llmon --ms2130-hid /dev/videoN`: an 8-byte HID request/response passthrough on stdin/stdout that uses the same libusb access as the viewer. It holds the HID interface only for each short batch, so the viewer, `open-ms2130-ctl` and `ms2130_reg` keep working.
 
 ## Latency behavior
 

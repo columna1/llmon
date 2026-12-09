@@ -1,0 +1,107 @@
+"""open-ms2130 launcher support: EDID model, USB 2.0 warning, HID passthrough errors."""
+import json
+import os
+from pathlib import Path
+import random
+import subprocess
+import sys
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+import ms2130_edid as E  # noqa: E402
+import launcher  # noqa: E402
+import ms2130_settings as S  # noqa: E402
+
+BIN = ROOT / "build" / "llmon"
+HAVE_EDID_DECODE = E.edid_decode(b"")[0] is not None
+
+
+class EdidTests(unittest.TestCase):
+    def check(self, cfg):
+        e = E.build(cfg)
+        self.assertEqual(len(e), 256)
+        self.assertIsNone(E.check_bytes(e))
+        for b in (0, 128):
+            self.assertEqual(sum(e[b:b + 128]) & 0xFF, 0)
+        parsed, notes, exact = E.parse(e)
+        self.assertTrue(exact, notes)
+        self.assertEqual(parsed.modes, cfg.modes | {cfg.preferred, "640x480"})
+        self.assertEqual(parsed.preferred, cfg.preferred)
+        if HAVE_EDID_DECODE:
+            ok, text = E.edid_decode(e)
+            self.assertTrue(ok, text[-1500:])
+
+    def test_presets(self):
+        for name, cfg in E.PRESETS.items():
+            with self.subTest(preset=name):
+                self.check(cfg)
+
+    def test_random_selections(self):
+        rng = random.Random(7)
+        keys = [m.key for m in E.CATALOG]
+        for i in range(40 if HAVE_EDID_DECODE else 300):
+            sel = set(rng.sample(keys, rng.randint(1, len(keys))))
+            cfg = E.EdidConfig(name=f"T{i}", serial=100 + i, preferred=rng.choice(sorted(sel)), modes=sel,
+                               audio_rates=set(rng.sample([32, 44, 48], rng.randint(0, 3))), ycbcr=rng.random() < .5)
+            with self.subTest(i=i):
+                self.check(cfg)
+
+    def test_catalog_timings_match_refresh(self):
+        for m in E.CATALOG:
+            label_hz = float(m.label.split("@")[1].split()[0])
+            self.assertAlmostEqual(m.timing.refresh, label_hz, delta=0.35, msg=m.key)  # DMT 60 Hz modes run at 59.89-60.32
+
+    def test_foreign_edid_kept_and_limits_checked(self):
+        e = bytearray(E.build(E.EdidConfig()))
+        e[128 + 4 + 1] = 200                  # an unknown VIC: parse can't reproduce it
+        e = E.normalize(bytes(e))
+        _, notes, exact = E.parse(e)
+        self.assertFalse(exact)
+        self.assertTrue(any("VIC 200" in n for n in notes))
+        self.assertIn("header", E.check_bytes(b"\x01" * 256))
+        two_ext = bytearray(e)
+        two_ext[126] = 2
+        self.assertIn("extension", E.check_bytes(bytes(two_ext)))
+        self.assertEqual(len(E.normalize(e[:128])), 256)
+
+
+class LauncherTests(unittest.TestCase):
+    def test_usb2_warning(self):
+        self.assertEqual(launcher.link_warning({"usb_speed_mbps": 5000}), "")
+        self.assertEqual(launcher.link_warning({"usb_speed_mbps": -1}), "")
+        self.assertIn("USB 2.0 link (480 Mbps)", launcher.link_warning({"usb_speed_mbps": 480}))
+        self.assertIn("640×480", launcher.link_warning({"usb_speed_mbps": 480, "open_ms2130": True}))
+
+    def test_probe_reports_link_and_firmware(self):
+        p = subprocess.run([str(BIN), "--probe"], env=dict(os.environ, SDL_AUDIODRIVER="dummy"),
+                           capture_output=True, text=True, timeout=15)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        for d in json.loads(p.stdout)["devices"]:
+            self.assertIsInstance(d["usb_speed_mbps"], int)
+            self.assertIsInstance(d["open_ms2130"], bool)
+            self.assertIsInstance(d["usb_product"], str)
+
+    def test_hid_passthrough_without_stick(self):
+        p = subprocess.run([str(BIN), "--ms2130-hid", "/dev/llmon-missing-device"], input="300 a1 00\n",
+                           capture_output=True, text=True, timeout=15)
+        self.assertEqual(p.returncode, 1)
+        self.assertTrue(p.stdout.startswith("ERR "), p.stdout)
+        with self.assertRaises(S.StickError):
+            S.Stick(BIN, "/dev/llmon-missing-device").status()
+
+    def test_status_description(self):
+        s = {"proto": 10, "flags": 0x01 | 0x20 | 0x08, "in_w": 1920, "in_h": 1080, "cs": 0, "ticks": 400000,
+             "clk_raw": 25344, "audio_rate": 48000, "mute": 0, "audio_alt": 0, "fmt": 1, "frame": 1,
+             "interval": 166666, "uid_valid": 1, "low_latency": 1, "build_flags": 0, "edid_flags": 0x30,
+             "cfg": {}, "avi_q": 1, "avi_vic": 16, "rgb_full": 0, "git": 0x1234abcd, "git_count": 9}
+        rows = dict(S.describe(s))
+        self.assertIn("1920×1080 @ 60.000 Hz", rows["HDMI input"])
+        self.assertIn("RGB limited range (AVI Q=limited)", rows["HDMI input"])
+        self.assertEqual(rows["Hot-plug (HPD)"], "high, only while streaming")
+        self.assertIn("YUY2 1920×1080 @ 60.00 fps, streaming live", rows["UVC output"])
+        self.assertIn("git 1234abcd", rows["Firmware"])
+
+
+if __name__ == "__main__":
+    unittest.main()

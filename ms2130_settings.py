@@ -1,0 +1,583 @@
+#!/usr/bin/env python3
+"""open-ms2130 settings window for the LLMon launcher: live status, firmware settings and an
+EDID editor. HID traffic goes through `llmon --ms2130-hid` (libusb, the same access path the
+viewer uses), one short batch at a time, so the viewer and open-ms2130-ctl can use the
+interface in between. Protocol: open-ms2130 docs/registers.md (ops 0xA1 / 0xA2 / 0xA3)."""
+import pathlib
+import queue
+import subprocess
+import threading
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+import ms2130_edid as E
+
+OP_STATUS, OP_CONFIG, OP_EDID = 0xA1, 0xA2, 0xA3
+CFG_SAVED, CFG_RESET = 0x80, 0xFE
+SAVE_TIMEOUT_MS = 3000  # a save may erase a 4 KB flash sector
+UVC_SIZES = [(1920, 1080), (1600, 1200), (1360, 768), (1280, 1024), (1280, 960), (1280, 720),
+             (1024, 768), (800, 600), (720, 576), (720, 480), (640, 480)]
+CS_NAMES = ["RGB", "YCbCr 4:2:2", "YCbCr 4:4:4", "YCbCr 4:2:0"]
+EDID_SOURCES = ["built-in", "uploaded (until replug)", "saved custom (loaded at boot)"]
+SAVE_ERRORS = {1: "no settings store (flash smaller than 128 KB)", 2: "flash write/verify failed", 3: "unknown field"}
+
+# key, label, (value 1 text, value 0 text), minimum status protocol, live value changeable
+SETTINGS = [
+    (0x01, "FRC buffer mode", ("Low latency (single buffer, can tear)", "Tear-free (double buffer, +1 frame)"), 4, True),
+    (0x02, "Aspect ratio", ("Pillarbox / letterbox", "Stretch to fill"), 5, True),
+    (0x04, "HDMI hot-plug (HPD)", ("Only while streaming (stock-like, lowest idle power)", "Always connected"), 10, True),
+    (0x03, "USB link at boot", ("Force USB 2.0 High-Speed (testing)", "USB 3.0 SuperSpeed capable"), 5, False),
+]
+
+
+class StickError(Exception):
+    pass
+
+
+class Stick:
+    """Batches of 8-byte HID requests through `llmon --ms2130-hid DEVICE`."""
+
+    def __init__(self, binary, device):
+        self.binary, self.device = str(binary), device
+
+    def xfer(self, reqs):
+        reqs = [(bytes(r), 300) if isinstance(r, (bytes, bytearray, list)) else (bytes(r[0]), r[1]) for r in reqs]
+        data = "".join(f"{t} {b.hex()}\n" for b, t in reqs)
+        try:
+            p = subprocess.run([self.binary, "--ms2130-hid", self.device], input=data, capture_output=True,
+                               text=True, timeout=10 + sum(t for _, t in reqs) / 1000)
+        except subprocess.TimeoutExpired as exc:
+            raise StickError("the stick stopped answering") from exc
+        lines = p.stdout.splitlines()
+        if p.returncode and (not lines or len(lines) < len(reqs)):
+            raise StickError(lines[-1][4:] if lines and lines[-1].startswith("ERR") else p.stderr.strip() or "HID access failed")
+        out = []
+        for line in lines:
+            if not line.startswith("OK "):
+                raise StickError(line[4:] or "HID error")
+            out.append(bytes.fromhex(line[3:]))
+        if len(out) != len(reqs):
+            raise StickError("short HID answer")
+        return out
+
+    # ---- status (0xA1) and settings (0xA2) ----
+    def status(self):
+        pages = [0, 1, 2, 3, 4, 8, 11, 12, 13, 14]
+        keys = [k for k, *_ in SETTINGS] + [k | CFG_SAVED for k, *_ in SETTINGS]
+        r = self.xfer([bytes([OP_STATUS, p]) for p in pages] + [bytes([OP_CONFIG, k, 0, 0]) for k in keys])
+        pg = {}
+        for p, resp in zip(pages, r):
+            pg[p] = resp[2:8] if resp[0] == OP_STATUS and resp[1] == p else None
+        cfg = {}
+        for k, resp in zip(keys, r[len(pages):]):
+            cfg[k] = resp[2] if resp[0] == OP_CONFIG and resp[1] == k and resp[3] == 1 else None
+        if pg[0] is None or pg[4] is None:
+            raise StickError("firmware has no status op (too old)")
+        le = lambda b, o, n: int.from_bytes(b[o:o + n], "little")
+        d0, d1, d2, d3, d4 = pg[0], pg[1], pg[2], pg[3], pg[4]
+        s = {"proto": d4[0], "flags": d0[0], "in_w": le(d0, 1, 2), "in_h": le(d0, 3, 2), "cs": d0[5],
+             "ticks": le(d1, 0, 4) if d1 else 0, "clk_raw": le(d1, 4, 2) if d1 else 0,
+             "audio_rate": le(d2, 0, 4) if d2 else 0, "mute": d2[4] if d2 else 0, "audio_alt": d2[5] if d2 else 0,
+             "fmt": d3[0] if d3 else 0, "frame": d3[1] if d3 else 0, "interval": le(d3, 2, 4) if d3 else 0,
+             "uid_valid": d4[2], "low_latency": d4[3], "build_flags": d4[4], "edid_flags": d4[5], "cfg": cfg}
+        if pg[8]:
+            s.update(hw_live=pg[8][5] & 1)
+        if pg[11]:
+            s.update(git=le(pg[11], 0, 4), git_count=le(pg[11], 4, 2))
+        if pg[12]:
+            s.update(store=pg[12][0], store_slots=le(pg[12], 1, 2))
+        if pg[13] and s["proto"] >= 7:
+            s.update(avi_q=pg[13][0], avi_vic=pg[13][1], rgb_full=pg[13][2] & 1)
+        if pg[14] and s["proto"] >= 8:
+            s.update(volume=int.from_bytes(pg[14][0:2], "little", signed=True) / 256, aud_health=pg[14][3],
+                     aud_recovers=pg[14][4])
+        return s
+
+    def config(self, key, value):
+        r = self.xfer([(bytes([OP_CONFIG, key, 1, value]), SAVE_TIMEOUT_MS if key & CFG_SAVED or key == CFG_RESET else 300)])[0]
+        if r[0] != OP_CONFIG or r[1] != key or r[3] != 1:
+            raise StickError("the firmware doesn't support this setting")
+        if r[4]:
+            raise StickError("saving failed: " + SAVE_ERRORS.get(r[4], "unknown error"))
+        return r[2]
+
+    # ---- EDID (0xA3, protocol >= 6) ----
+    def edid_read(self, sub=0x02):
+        offs = range(0, 256, 5)
+        r = self.xfer([bytes([OP_EDID, sub, o]) for o in offs])
+        e = bytearray()
+        for o, resp in zip(offs, r):
+            if resp[0] != OP_EDID or resp[1] != sub or resp[2] != o:
+                raise StickError("bad EDID read answer (firmware too old?)")
+            e += resp[3:3 + min(5, 256 - o)]
+        return bytes(e)
+
+    def edid_info(self):
+        r = self.xfer([bytes([OP_EDID, 0])])[0]
+        if r[0] != OP_EDID or r[1] != 0:
+            raise StickError("firmware has no live EDID op (needs status protocol 6)")
+        return {"source": r[2], "saved": r[3], "pulse": r[4]}
+
+    def edid_apply(self, e, save):
+        """Stage e, verify the staging buffer, then apply (and with save, make it the boot EDID)."""
+        self.xfer([bytes([OP_EDID, 1, o]) + e[o:o + 5] for o in range(0, 256, 5)])
+        if self.edid_read(0x04) != e:
+            raise StickError("EDID upload verify failed (staging buffer differs)")
+        self._edid_apply_op(0x02 if save else 0x00)
+
+    def edid_default(self, clear_saved):
+        self._edid_apply_op(0x01 | (0x02 if clear_saved else 0))
+
+    def _edid_apply_op(self, flags):
+        r = self.xfer([(bytes([OP_EDID, 3, flags]), SAVE_TIMEOUT_MS)])[0]
+        errs = {1: "no flash store", 2: "flash write/verify failed", 4: "not a valid EDID (bad header or > 1 extension)"}
+        if r[0] != OP_EDID or r[1] != 3:
+            raise StickError("bad EDID apply answer")
+        if r[2]:
+            raise StickError("EDID apply failed: " + errs.get(r[2], "unknown error"))
+
+
+def describe(s):
+    """Status lines as (label, text) for the Status tab."""
+    f = s["flags"]
+    rows = []
+    if f & 1:
+        fps = 24e6 / s["ticks"] if s["ticks"] else 0
+        cs = CS_NAMES[s["cs"]] if s["cs"] < 4 else "?"
+        if s["cs"] == 0 and "rgb_full" in s:
+            q = s["avi_q"]
+            why = "DVI" if q == 0xFF else "AVI Q=limited" if q == 1 else "AVI Q=full" if q == 2 else (
+                "CE timing" if s["avi_vic"] > 1 else "IT timing")
+            cs = f"RGB {'full' if s['rgb_full'] else 'limited'} range ({why})"
+        rows.append(("HDMI input", f"{s['in_w']}×{s['in_h']} @ {fps:.3f} Hz, {cs}, TMDS {s['clk_raw'] * 375 / 64 / 1000:.2f} MHz"))
+        rate = s["audio_rate"]
+        note = " (unsupported: the MS2130 only takes ≤ 48 kHz)" if rate > 48000 else " (resampled to 48 kHz)" if rate != 48000 else ""
+        rows.append(("HDMI audio", f"{rate} Hz{note}"))
+    else:
+        rows.append(("HDMI input", f"NO SIGNAL (+5V {'present' if f & 2 else 'absent'}, TMDS clock "
+                                   f"{'stable' if f & 4 else 'not stable'})"))
+        rows.append(("HDMI audio", "—"))
+    if s["proto"] >= 10:
+        ef = s["edid_flags"]
+        rows.append(("Hot-plug (HPD)", ("high" if ef & 0x20 else "low: the source sees no display") + ", " +
+                     ("only while streaming" if ef & 0x10 else "always connected")))
+    i = max(0, s["frame"] - 1)
+    w, h = UVC_SIZES[i] if s["proto"] >= 9 and i < 11 else (0, 0)
+    fps = 1e7 / s["interval"] if s["interval"] else 0
+    state = ("streaming the NO SIGNAL screen" if f & 0x10 else "streaming live") if f & 8 else "idle"
+    rows.append(("UVC output", f"{'MJPEG' if s['fmt'] == 2 else 'YUY2'} {w}×{h} @ {fps:.2f} fps, {state}, "
+                               f"{'pillarbox' if f & 0x80 else 'stretch'}"))
+    rows.append(("FRC mode", "low latency (single buffer)" if s["low_latency"] else "tear-free (double buffer)"))
+    aud = "streaming" if f & 0x40 else "armed" if s["audio_alt"] else "idle"
+    if "volume" in s:
+        aud += f", volume {s['volume']:.0f} dB"
+    if s["mute"]:
+        aud += ", muted"
+    rows.append(("UAC audio", aud))
+    if s["proto"] >= 6:
+        ef = s["edid_flags"]
+        rows.append(("EDID", EDID_SOURCES[ef & 3] if (ef & 3) < 3 else "?") )
+    rows.append(("USB link", "SuperSpeed (5 Gbps)" if f & 0x20 else "High-Speed (480 Mbps): USB 2.0 port, hub or cable"))
+    if "git" in s:
+        rows.append(("Firmware", f"git {s['git']:08x}, commit #{s['git_count']}"
+                                 f"{', dirty' if s['build_flags'] & 1 else ''}, status protocol {s['proto']}"))
+    return rows
+
+
+class SettingsWindow(tk.Toplevel):
+    def __init__(self, master, binary, device, name="open-ms2130"):
+        super().__init__(master)
+        self.stick = Stick(binary, device)
+        self.title(f"open-ms2130 settings · {device}")
+        self.geometry("960x800")
+        self.minsize(820, 640)
+        self.configure(bg="#11151c")
+        self.jobs = queue.Queue()
+        self.results = queue.Queue()
+        self.closed = False
+        self.status_busy = False
+        self.proto = 0
+        self.edid_bytes = None       # bytes as loaded/read, kept until a form field changes
+        self.edid_origin = ""
+        self.loading_form = False
+        self.check_after = None
+        threading.Thread(target=self._worker, daemon=True).start()
+
+        top = ttk.Frame(self, padding=(18, 14, 18, 4))
+        top.pack(fill="x")
+        ttk.Label(top, text="open-ms2130", style="Title.TLabel").pack(side="left")
+        self.header = tk.StringVar(value=f"{name} · {device}")
+        ttk.Label(top, textvariable=self.header, style="Muted.TLabel").pack(side="left", padx=14, pady=(10, 0))
+        self.message = tk.StringVar(value="Reading the stick…")
+        ttk.Label(self, textvariable=self.message, style="Muted.TLabel", wraplength=860, padding=(18, 0)).pack(fill="x")
+        nb = ttk.Notebook(self)
+        nb.pack(fill="both", expand=True, padx=14, pady=10)
+        self._build_status(nb)
+        self._build_settings(nb)
+        self._build_edid(nb)
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        self.run(self.stick.status, self._got_status)
+        self.run(self._edid_initial, self._got_edid_initial, quiet=True)
+        self.after(100, self._poll)
+        self.after(1500, self._refresh_status)
+
+    # ---- background work ----
+    def run(self, fn, done=None, err=None, quiet=False):
+        self.jobs.put((fn, done, err, quiet))
+
+    def _worker(self):
+        while True:
+            fn, done, err, quiet = self.jobs.get()
+            try:
+                self.results.put((done, fn(), None, quiet, err))
+            except Exception as exc:  # StickError, OSError, ValueError
+                self.results.put((done, None, exc, quiet, err))
+
+    def _poll(self):
+        if self.closed:
+            return
+        try:
+            while True:
+                done, value, exc, quiet, err = self.results.get_nowait()
+                if exc is not None:
+                    if err:
+                        err(exc)
+                    elif not quiet:
+                        self.message.set(f"Error: {exc}")
+                elif done:
+                    done(value)
+        except queue.Empty:
+            pass
+        self.after(100, self._poll)
+
+    def _refresh_status(self):
+        if self.closed:
+            return
+        if self.status_busy or not self.jobs.empty():
+            self.after(500, self._refresh_status)
+            return
+        self.status_busy = True
+
+        def fail(exc):
+            self.status_busy = False
+            self.status_note.set(f"Status unavailable: {exc}")
+        self.run(self.stick.status, self._got_status, err=fail)
+        self.after(1500, self._refresh_status)
+
+    def close(self):
+        self.closed = True
+        self.destroy()
+
+    # ---- Status tab ----
+    def _build_status(self, nb):
+        f = ttk.Frame(nb, padding=16)
+        nb.add(f, text="Status")
+        self.status_rows = {}
+        self.status_grid = ttk.Frame(f)
+        self.status_grid.pack(fill="x", anchor="n")
+        self.status_note = tk.StringVar(value="Refreshes every 1.5 s while this window is open.")
+        ttk.Label(f, textvariable=self.status_note, style="Muted.TLabel").pack(anchor="w", pady=(16, 0))
+
+    def _got_status(self, s):
+        self.status_busy = False
+        first = self.proto == 0
+        self.proto = s["proto"]
+        rows = describe(s)
+        for i, (label, text) in enumerate(rows):
+            if label not in self.status_rows:
+                ttk.Label(self.status_grid, text=label.upper(), style="Muted.TLabel", width=16).grid(row=i, column=0, sticky="nw", pady=3)
+                var = tk.StringVar()
+                ttk.Label(self.status_grid, textvariable=var, wraplength=640).grid(row=i, column=1, sticky="w", pady=3)
+                self.status_rows[label] = var
+            self.status_rows[label].set(text)
+        self.status_note.set("Refreshes every 1.5 s while this window is open.")
+        self._show_settings(s)
+        if first:
+            self.message.set("Changes apply immediately. “Boot default” is stored in the stick's flash and survives "
+                             "replugs and reflashing.")
+        if self.proto >= 6:
+            ef = s["edid_flags"]
+            self.edid_live.set(f"Stick: {EDID_SOURCES[ef & 3] if (ef & 3) < 3 else '?'} EDID live"
+                               f"{', custom EDID saved for boot' if ef & 4 else ''}"
+                               f"{' · HPD pulse in progress' if ef & 8 else ''}")
+
+    # ---- Settings tab ----
+    def _build_settings(self, nb):
+        f = ttk.Frame(nb, padding=16)
+        nb.add(f, text="Settings")
+        ttk.Label(f, text="SETTING", style="Muted.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(f, text="NOW", style="Muted.TLabel").grid(row=0, column=1, sticky="w", padx=10)
+        ttk.Label(f, text="BOOT DEFAULT (SAVED IN FLASH)", style="Muted.TLabel").grid(row=0, column=2, sticky="w")
+        self.setting_widgets = {}
+        for row, (key, label, (on, off), proto, live_ok) in enumerate(SETTINGS, start=1):
+            ttk.Label(f, text=label).grid(row=row, column=0, sticky="w", pady=8)
+            live = ttk.Combobox(f, state="disabled", width=36, values=[on, off])
+            live.grid(row=row, column=1, sticky="w", padx=10)
+            saved = ttk.Combobox(f, state="disabled", width=36, values=["Not saved (built-in default)", on, off])
+            saved.grid(row=row, column=2, sticky="w")
+            live.bind("<<ComboboxSelected>>", lambda _e, k=key: self._set_live(k))
+            saved.bind("<<ComboboxSelected>>", lambda _e, k=key: self._set_saved(k))
+            self.setting_widgets[key] = (live, saved, proto, live_ok)
+        notes = ("FRC buffer mode: LLMon switches to low latency while the viewer runs (L toggles) and restores the "
+                 "previous mode when it exits.\n"
+                 "HDMI hot-plug: “Only while streaming” makes the source drop the display ~3 s after the last video or "
+                 "audio stream stops (idle ~35 mA instead of ~100 mA); each stream start then waits for the source to "
+                 "modeset (~1–4 s of NO SIGNAL), and status can't see the input while idle.\n"
+                 "USB link at boot: takes effect at the next replug; for testing the USB 2.0 path on a USB 3 port.")
+        ttk.Label(f, text=notes, style="Muted.TLabel", wraplength=820, justify="left").grid(
+            row=len(SETTINGS) + 1, column=0, columnspan=3, sticky="w", pady=(18, 10))
+        ttk.Button(f, text="Reset all boot defaults…", command=self._reset_saved).grid(
+            row=len(SETTINGS) + 2, column=0, sticky="w")
+
+    def _show_settings(self, s):
+        cfg = s["cfg"]
+        for key, (live, saved, proto, live_ok) in self.setting_widgets.items():
+            v, sv = cfg.get(key), cfg.get(key | CFG_SAVED)
+            ok = s["proto"] >= proto and v is not None
+            if live.focus_get() not in (live, saved):  # don't fight an open dropdown
+                if v is not None:
+                    live.current(0 if v else 1)
+                if sv is not None:
+                    saved.current(0 if sv == 0xFF else 1 if sv else 2)
+            live.configure(state="readonly" if ok and live_ok else "disabled")
+            saved.configure(state="readonly" if ok and sv is not None else "disabled")
+
+    def _set_live(self, key):
+        live = self.setting_widgets[key][0]
+        val = 1 if live.current() == 0 else 0
+        self.run(lambda: self.stick.config(key, val), lambda _v: self.message.set("Applied."))
+
+    def _set_saved(self, key):
+        i = self.setting_widgets[key][1].current()
+        val = 0xFF if i == 0 else 1 if i == 1 else 0
+        note = " Replug the stick to apply it." if key == 0x03 else ""
+        self.run(lambda: self.stick.config(key | CFG_SAVED, val), lambda _v: self.message.set("Boot default saved." + note))
+
+    def _reset_saved(self):
+        if messagebox.askyesno("Reset boot defaults",
+                               "Clear every saved boot default and the saved custom EDID?\n"
+                               "The live settings stay until the next replug.", parent=self):
+            self.run(lambda: self.stick.config(CFG_RESET, 0),
+                     lambda _v: self.message.set("Saved defaults cleared; the next replug uses the built-in defaults."))
+
+    # ---- EDID tab ----
+    def _build_edid(self, nb):
+        f = ttk.Frame(nb, padding=12)
+        nb.add(f, text="EDID")
+        bar = ttk.Frame(f)
+        bar.pack(fill="x")
+        ttk.Label(bar, text="Start from").pack(side="left")
+        self.preset = ttk.Combobox(bar, state="readonly", width=34, values=list(E.PRESETS))
+        self.preset.pack(side="left", padx=6)
+        self.preset.bind("<<ComboboxSelected>>", self._load_preset)
+        ttk.Button(bar, text="Read from stick", command=self._read_live).pack(side="left", padx=4)
+        ttk.Button(bar, text="Open .bin…", command=self._open_file).pack(side="left", padx=4)
+        ttk.Button(bar, text="Save .bin…", command=self._save_file).pack(side="left", padx=4)
+        self.edid_live = tk.StringVar(value="")
+        ttk.Label(f, textvariable=self.edid_live, style="Muted.TLabel").pack(anchor="w", pady=(6, 0))
+
+        act = ttk.Frame(f)
+        act.pack(side="bottom", fill="x", pady=(6, 0))
+        ttk.Button(act, text="Apply to stick", style="Go.TButton", command=lambda: self._apply(False)).pack(side="left")
+        ttk.Button(act, text="Apply and save for boot", command=lambda: self._apply(True)).pack(side="left", padx=8)
+        ttk.Button(act, text="Built-in EDID", command=lambda: self._default(False)).pack(side="left", padx=(20, 0))
+        ttk.Button(act, text="Built-in + clear saved", command=lambda: self._default(True)).pack(side="left", padx=8)
+        body = ttk.Frame(f)
+        body.pack(fill="both", expand=True, pady=8)
+        form = ttk.Frame(body)
+        form.pack(side="left", fill="y", anchor="n")
+        self.v_name = tk.StringVar(value="open-ms2130")
+        self.v_serial = tk.StringVar(value="1")
+        self.v_pref = tk.StringVar()
+        self.v_modes = {m.key: tk.BooleanVar(value=True) for m in E.CATALOG}
+        self.v_audio = {r: tk.BooleanVar(value=True) for r in (32, 44, 48)}
+        self.v_ycbcr = tk.BooleanVar(value=True)
+        r = ttk.Frame(form)
+        r.pack(fill="x")
+        ttk.Label(r, text="Monitor name").grid(row=0, column=0, sticky="w")
+        ttk.Entry(r, textvariable=self.v_name, width=16).grid(row=0, column=1, sticky="w", padx=6)
+        ttk.Label(r, text="Serial").grid(row=0, column=2, sticky="w", padx=(10, 0))
+        ttk.Spinbox(r, textvariable=self.v_serial, from_=0, to=99999, width=7).grid(row=0, column=3, sticky="w", padx=6)
+        ttk.Label(r, text="Preferred mode").grid(row=1, column=0, sticky="w", pady=6)
+        self.pref_box = ttk.Combobox(r, state="readonly", width=34, values=[m.label for m in E.CATALOG])
+        self.pref_box.grid(row=1, column=1, columnspan=3, sticky="w", padx=6)
+        self.pref_box.bind("<<ComboboxSelected>>", lambda _e: self._form_changed())
+        ttk.Label(form, text="MODES OFFERED TO THE SOURCE", style="Muted.TLabel").pack(anchor="w", pady=(8, 2))
+        grid = ttk.Frame(form)
+        grid.pack(fill="x")
+        for i, m in enumerate(E.CATALOG):
+            cb = ttk.Checkbutton(grid, text=m.label, variable=self.v_modes[m.key], command=self._form_changed)
+            cb.grid(row=i % 11, column=i // 11, sticky="w", padx=(0, 12))
+            if m.key == "640x480":
+                cb.configure(state="disabled")  # mandatory for HDMI
+        ttk.Label(form, text="AUDIO (2-CHANNEL LPCM)", style="Muted.TLabel").pack(anchor="w", pady=(8, 2))
+        a = ttk.Frame(form)
+        a.pack(fill="x")
+        for rate, text in ((32, "32 kHz"), (44, "44.1 kHz"), (48, "48 kHz")):
+            ttk.Checkbutton(a, text=text, variable=self.v_audio[rate], command=self._form_changed).pack(side="left", padx=(0, 10))
+        ttk.Checkbutton(form, text="Offer YCbCr 4:4:4 / 4:2:2 input (otherwise RGB only)", variable=self.v_ycbcr,
+                        command=self._form_changed).pack(anchor="w", pady=(8, 0))
+        ttk.Label(form, text="Always set: 640×480 (required by HDMI) and selectable RGB range (the firmware reads "
+                             "the source's AVI range bits).\nAudio above 48 kHz isn't offered: the MS2130 can't capture it.",
+                  style="Muted.TLabel", wraplength=500, justify="left").pack(anchor="w", pady=(8, 0))
+        for var in [self.v_name, self.v_serial]:
+            var.trace_add("write", lambda *_: self._form_changed())
+
+        right = ttk.Frame(body)
+        right.pack(side="left", fill="both", expand=True, padx=(14, 0))
+        self.check_label = tk.StringVar(value="")
+        ttk.Label(right, textvariable=self.check_label, wraplength=400).pack(anchor="w", fill="x")
+        self.preview = tk.Text(right, height=20, width=50, bg="#0b0e13", fg="#cfd8e6", insertbackground="#cfd8e6",
+                               font=("Monospace", 9), relief="flat", wrap="word")
+        self.preview.pack(fill="both", expand=True, pady=4)
+
+        self.preset.current(0)
+        self._set_form(E.PRESETS[self.preset.get()], origin="preset")
+
+    def _edid_initial(self):
+        return self.stick.edid_read()
+
+    def _got_edid_initial(self, e):
+        self._load_bytes(e, "the stick's live EDID")
+
+    def _form_config(self):
+        modes = {k for k, v in self.v_modes.items() if v.get()}
+        i = self.pref_box.current()
+        pref = E.CATALOG[i].key if i >= 0 else "1080p60"
+        try:
+            serial = int(self.v_serial.get() or 0)
+        except ValueError:
+            raise ValueError("Serial must be a number")
+        return E.EdidConfig(name=self.v_name.get()[:13], serial=serial, preferred=pref, modes=modes | {pref},
+                            audio_rates={r for r, v in self.v_audio.items() if v.get()}, ycbcr=self.v_ycbcr.get())
+
+    def _set_form(self, cfg, origin):
+        self.loading_form = True
+        self.v_name.set(cfg.name)
+        self.v_serial.set(str(cfg.serial))
+        self.pref_box.current([m.key for m in E.CATALOG].index(cfg.preferred))
+        for k, v in self.v_modes.items():
+            v.set(k in cfg.modes or k == "640x480")
+        for r, v in self.v_audio.items():
+            v.set(r in cfg.audio_rates)
+        self.v_ycbcr.set(cfg.ycbcr)
+        self.loading_form = False
+        if origin == "preset":
+            self.edid_bytes = None
+            self.edid_origin = ""
+        self._schedule_check()
+
+    def _form_changed(self):
+        if self.loading_form:
+            return
+        if self.pref_box.current() >= 0:
+            self.v_modes[E.CATALOG[self.pref_box.current()].key].set(True)
+        if self.edid_bytes is not None:
+            self.edid_bytes = None
+            self.edid_origin = ""
+        self._schedule_check()
+
+    def _load_preset(self, _e=None):
+        self._set_form(E.PRESETS[self.preset.get()], origin="preset")
+        self.message.set(f"Loaded preset “{self.preset.get()}”. Apply it to the stick to make the source renegotiate.")
+
+    def _load_bytes(self, e, origin):
+        problem = E.check_bytes(e)
+        if problem:
+            self.message.set(f"Can't use {origin}: {problem}")
+            return
+        e = E.normalize(e)
+        cfg, notes, exact = E.parse(e)
+        self.preset.set("")
+        self._set_form(cfg, origin="bytes")
+        self.edid_bytes = None if exact else e
+        self.edid_origin = origin
+        extra = "" if exact else " It's kept byte for byte until you change a field (editing regenerates it from the form)."
+        self.message.set(f"Loaded {origin}.{extra}" + (" " + " ".join(notes) if notes else ""))
+        self._schedule_check()
+
+    def current_bytes(self):
+        if self.edid_bytes is not None:
+            return self.edid_bytes
+        return E.build(self._form_config())
+
+    def _schedule_check(self):
+        if self.check_after:
+            self.after_cancel(self.check_after)
+        self.check_after = self.after(250, self._check)
+
+    def _check(self):
+        self.check_after = None
+        try:
+            e = self.current_bytes()
+        except ValueError as exc:
+            self.check_label.set(f"✗ {exc}")
+            self.preview.delete("1.0", "end")
+            return
+        src = f"Using {self.edid_origin} as loaded." if self.edid_bytes is not None else "Generated from the form."
+        ok, text = E.edid_decode(e)
+        verdict = "edid-decode --check: PASS" if ok else "edid-decode --check: FAIL" if ok is False else "edid-decode not installed"
+        self.check_label.set(f"{'✓' if ok else '!'} {verdict} · {src}")
+        hexdump = "\n".join(" ".join(f"{b:02x}" for b in e[i:i + 16]) for i in range(0, 256, 16))
+        self.preview.delete("1.0", "end")
+        self.preview.insert("end", E.summary(e) + "\n\n" + (text + "\n\n" if ok is not None else "") + hexdump)
+
+    def _read_live(self):
+        self.message.set("Reading the live EDID…")
+        self.run(self.stick.edid_read, lambda e: self._load_bytes(e, "the stick's live EDID"))
+
+    def _open_file(self):
+        path = filedialog.askopenfilename(parent=self, title="Open EDID", filetypes=[("EDID", "*.bin *.edid *.raw"), ("All files", "*")])
+        if not path:
+            return
+        try:
+            data = pathlib.Path(path).read_bytes()
+        except OSError as exc:
+            self.message.set(f"Can't read {path}: {exc}")
+            return
+        if len(data) > 256 and data[:8] == E.HEADER and data[126] > 1:
+            if not messagebox.askyesno("Too many extension blocks",
+                                       f"This EDID has {data[126]} extension blocks; the stick holds the base block "
+                                       "and one extension. Keep only the first extension?", parent=self):
+                return
+            data = data[:126] + b"\x01" + data[127:256]
+        self._load_bytes(data, pathlib.Path(path).name)
+
+    def _save_file(self):
+        try:
+            e = self.current_bytes()
+        except ValueError as exc:
+            self.message.set(str(exc))
+            return
+        path = filedialog.asksaveasfilename(parent=self, title="Save EDID", defaultextension=".bin",
+                                            initialfile="open-ms2130-edid.bin", filetypes=[("EDID", "*.bin")])
+        if path:
+            pathlib.Path(path).write_bytes(e)
+            self.message.set(f"Saved {path} (check it with: edid-decode {path})")
+
+    def _apply(self, save):
+        try:
+            e = self.current_bytes()
+        except ValueError as exc:
+            self.message.set(str(exc))
+            return
+        ok, _ = E.edid_decode(e)
+        if ok is False and not messagebox.askyesno("EDID check failed",
+                                                   "edid-decode reports conformity failures for this EDID. Some sources "
+                                                   "may reject it. Apply anyway?", parent=self):
+            return
+        self.message.set("Uploading the EDID…")
+
+        def done(_v):
+            self.message.set("EDID applied" + (" and saved for boot" if save else " (until replug)") +
+                             ". HPD was pulsed, so the source re-reads it now (expect a short NO SIGNAL while it "
+                             "renegotiates; with hot-plug set to “only while streaming”, the source only sees it at "
+                             "the next stream).")
+        self.run(lambda: self.stick.edid_apply(e, save), done)
+
+    def _default(self, clear):
+        if clear and not messagebox.askyesno("Built-in EDID", "Go back to the built-in EDID and delete the saved custom one?", parent=self):
+            return
+        self.run(lambda: self.stick.edid_default(clear),
+                 lambda _v: self.message.set("Built-in EDID restored" + (" and the saved one cleared." if clear else
+                                             " (a saved custom EDID still loads at the next boot).")))

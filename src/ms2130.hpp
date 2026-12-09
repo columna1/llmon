@@ -1,7 +1,9 @@
 #pragma once
 
+#include <cctype>
 #include <cstdint>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -24,12 +26,32 @@ static inline int usb_speed_mbps(const std::string &dev_path) {
     }
     return -1;
 }
+
+// USB product string of the device behind /dev/videoX ("open-ms2130" on our firmware), or "".
+static inline std::string usb_product(const std::string &dev_path) {
+    std::error_code ec;
+    auto sys = std::filesystem::canonical(std::filesystem::path("/sys/class/video4linux")
+                                          / std::filesystem::path(dev_path).filename() / "device", ec);
+    if (ec) return "";
+    for (int depth = 0; depth < 4; ++depth) {
+        std::ifstream f(sys / "product");
+        std::string s;
+        if (std::getline(f, s) && !s.empty()) return s;
+        if (!sys.has_parent_path() || sys == sys.parent_path()) break;
+        sys = sys.parent_path();
+    }
+    return "";
+}
 } // namespace ms2130
 
 #ifdef LLMON_NO_LIBUSB
 namespace ms2130 {
 static inline bool tune_for_v4l2(const std::string &, int * = nullptr, int * = nullptr) { return false; }
 static inline int set_low_latency(const std::string &, int, std::string * = nullptr) { return -1; }
+static inline int hid_passthrough(const std::string &) {
+    std::cout << "ERR built without libusb\n";
+    return 1;
+}
 } // namespace ms2130
 #else
 #if defined(__GNUC__) || defined(__clang__)
@@ -101,7 +123,8 @@ static bool is_supported_ms213x(uint16_t vid, uint16_t pid, bool &is_ms213xs) {
     return false;
 }
 
-static int hid_set(libusb_device_handle *h, uint8_t hid_if, bool is_s, const uint8_t *data, size_t len) {
+static int hid_set(libusb_device_handle *h, uint8_t hid_if, bool is_s, const uint8_t *data, size_t len,
+                   unsigned timeout_ms = 300) {
     uint8_t tmp[65];
     const uint8_t *buf = data;
     size_t tlen = len;
@@ -113,16 +136,17 @@ static int hid_set(libusb_device_handle *h, uint8_t hid_if, bool is_s, const uin
     }
     return libusb_control_transfer(h,
         LIBUSB_REQUEST_TYPE_CLASS | LIBUSB_RECIPIENT_INTERFACE | LIBUSB_ENDPOINT_OUT,
-        0x09, (3 << 8) | 0x01, hid_if, const_cast<unsigned char *>(buf), static_cast<uint16_t>(tlen), 300);
+        0x09, (3 << 8) | 0x01, hid_if, const_cast<unsigned char *>(buf), static_cast<uint16_t>(tlen), timeout_ms);
 }
 
-static int hid_get(libusb_device_handle *h, uint8_t hid_if, bool is_s, uint8_t *data, size_t len) {
+static int hid_get(libusb_device_handle *h, uint8_t hid_if, bool is_s, uint8_t *data, size_t len,
+                   unsigned timeout_ms = 300) {
     uint8_t tmp[64];
     uint8_t *buf = is_s ? tmp : data;
     size_t tlen = is_s ? 64 : len;
     int r = libusb_control_transfer(h,
         LIBUSB_REQUEST_TYPE_CLASS | LIBUSB_RECIPIENT_INTERFACE | LIBUSB_ENDPOINT_IN,
-        0x01, (3 << 8) | 0x01, hid_if, buf, static_cast<uint16_t>(tlen), 300);
+        0x01, (3 << 8) | 0x01, hid_if, buf, static_cast<uint16_t>(tlen), timeout_ms);
     if (r >= 0 && is_s) std::memcpy(data, tmp + 1, len);
     return r;
 }
@@ -194,7 +218,14 @@ struct OpenFwHid {
         if (list) libusb_free_device_list(list, 1);
         if (!h) { err = "cannot open USB device (install a udev rule for 345f:*)"; return; }
         libusb_set_auto_detach_kernel_driver(h, 1);
+        // Another process (the launcher's settings window, open-ms2130-ctl watch) holds IF 4 only
+        // for a short batch, so wait it out instead of failing
         int r = libusb_claim_interface(h, 4);
+        for (int i = 0; r == LIBUSB_ERROR_BUSY && i < 20; ++i) {
+            struct timespec ts = { 0, 50 * 1000000L };
+            nanosleep(&ts, nullptr);
+            r = libusb_claim_interface(h, 4);
+        }
         claimed = r == 0;
         if (r == LIBUSB_ERROR_BUSY) err = "HID interface busy (is open-ms2130-ctl watch or ms2130_reg running?)";
         else if (r < 0) err = std::string("claim HID interface: ") + libusb_strerror(static_cast<libusb_error>(r));
@@ -216,6 +247,44 @@ static int set_low_latency(const std::string &v4l2_path, int on, std::string *wh
     int v = open_fw_config(hid.h, 1, on >= 0, static_cast<uint8_t>(on > 0));
     if (v < 0 && why) *why = "firmware lacks the settings op (status protocol < 4)";
     return v;
+}
+
+// --ms2130-hid: 8-byte HID request/response passthrough for the launcher's open-ms2130 settings
+// window, which implements the protocol (status 0xA1, settings 0xA2, EDID 0xA3). One request per
+// stdin line, "TIMEOUT_MS HEX" (up to 8 bytes); one answer per line, "OK HEX" (8 bytes) or
+// "ERR reason". The interface is held only until stdin closes, so the viewer can use it in between.
+static int hid_passthrough(const std::string &v4l2_path) {
+    OpenFwHid hid(v4l2_path);
+    if (!hid.claimed) { std::cout << "ERR " << hid.err << std::endl; return 1; }
+    std::string line;
+    while (std::getline(std::cin, line)) {
+        unsigned timeout = 300;
+        uint8_t cmd[8] = {}, resp[8] = {};
+        size_t n = 0, pos = 0;
+        try { timeout = static_cast<unsigned>(std::stoul(line, &pos)); } catch (...) { pos = std::string::npos; }
+        bool ok = pos != std::string::npos && timeout >= 50 && timeout <= 10000;
+        std::string hex;
+        for (size_t i = ok ? pos : line.size(); i < line.size(); ++i)
+            if (std::isxdigit(static_cast<unsigned char>(line[i]))) hex += line[i];
+            else if (line[i] != ' ') ok = false;
+        if (!ok || hex.empty() || hex.size() % 2 || hex.size() > 16) {
+            std::cout << "ERR bad request" << std::endl;
+            continue;
+        }
+        for (n = 0; n * 2 < hex.size(); ++n) cmd[n] = static_cast<uint8_t>(std::stoul(hex.substr(n * 2, 2), nullptr, 16));
+        int r = hid_set(hid.h, 4, false, cmd, sizeof(cmd), timeout);
+        if (r >= 0) r = hid_get(hid.h, 4, false, resp, sizeof(resp), timeout);
+        if (r < 0) {
+            std::cout << "ERR " << libusb_strerror(static_cast<libusb_error>(r)) << std::endl;
+            if (r == LIBUSB_ERROR_NO_DEVICE) return 1;
+            continue;
+        }
+        static const char *hx = "0123456789abcdef";
+        std::string out = "OK ";
+        for (uint8_t b : resp) { out += hx[b >> 4]; out += hx[b & 15]; }
+        std::cout << out << std::endl;
+    }
+    return 0;
 }
 
 // Apply low-latency MS2130 register tweaks over HID IF 4 (non-fatal on error or non-MS2130 devices).

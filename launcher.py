@@ -14,6 +14,17 @@ ROOT = pathlib.Path(__file__).resolve().parent
 BINARY = ROOT / "build" / "llmon"
 
 
+def link_warning(device):
+    """Warning text when the device sits on a USB 2.0 link, else ""."""
+    mbps = device.get("usb_speed_mbps", -1)
+    if not 0 < mbps < 5000:
+        return ""
+    fw = ("open-ms2130 offers YUY2 only up to 640×480 there; 1080p/720p use MJPEG."
+          if device.get("open_ms2130") else "Uncompressed 1080p/720p won't fit, so MJPEG or low frame rates are used.")
+    return (f"⚠ USB 2.0 link ({mbps} Mbps): {fw} Plug the card into a USB 3 port (often blue) "
+            "with a USB 3 cable and hub for full-rate uncompressed video.")
+
+
 class Launcher:
     def __init__(self, root):
         self.root = root
@@ -25,8 +36,8 @@ class Launcher:
         self.updating_audio = False
         self.audio_pending = False
         root.title("LLMon · USB capture viewer & KVM")
-        root.geometry("710x820")
-        root.minsize(650, 800)
+        root.geometry("710x900")
+        root.minsize(650, 880)
         root.configure(bg="#11151c")
         style = ttk.Style()
         style.theme_use("clam")
@@ -34,6 +45,9 @@ class Launcher:
         style.configure("TLabel", background="#11151c", foreground="#e9eef7", font=("Sans", 11))
         style.configure("Title.TLabel", font=("Sans", 26, "bold"))
         style.configure("Muted.TLabel", foreground="#a1adbe", font=("Sans", 10))
+        style.configure("Warn.TLabel", foreground="#ffc46b", font=("Sans", 10))
+        style.configure("TNotebook", background="#11151c", borderwidth=0)
+        style.configure("TNotebook.Tab", padding=(14, 6))
         style.configure("TCheckbutton", background="#11151c", foreground="#e9eef7")
         style.map("TCheckbutton", background=[("active", "#11151c")])
         style.configure("TButton", padding=(14, 10), font=("Sans", 11))
@@ -48,8 +62,14 @@ class Launcher:
         ttk.Label(row, text="CAPTURE DEVICE", style="Muted.TLabel").pack(side="left")
         self.refresh = ttk.Button(row, text="Refresh", command=self.scan)
         self.refresh.pack(side="right")
+        self.fw_settings = ttk.Button(row, text="open-ms2130 settings…", command=self.open_settings, state="disabled")
+        self.fw_settings.pack(side="right", padx=8)
+        self.settings_window = None
         self.device = ttk.Combobox(panel, state="readonly", font=("Sans", 11))
         self.device.pack(fill="x", pady=(8, 16))
+        self.link_warning = tk.StringVar(value="")
+        # Packed below the device list only while there is a warning
+        self.link_warning_label = ttk.Label(panel, textvariable=self.link_warning, style="Warn.TLabel", wraplength=640)
         self.device.bind("<<ComboboxSelected>>", self.select_device)
         ttk.Label(panel, text="VIDEO MODE", style="Muted.TLabel").pack(anchor="w")
         self.mode = ttk.Combobox(panel, state="readonly", font=("Sans", 11))
@@ -136,6 +156,9 @@ class Launcher:
         if i < 0 or i >= len(self.devices):
             return
         device = self.devices[i]
+        warning = link_warning(device)
+        self.show_link_warning(warning)
+        self.fw_settings.configure(state="normal" if device.get("open_ms2130") else "disabled")
         labels = []
         for m in device["modes"]:
             recommended = "  · recommended" if m["index"] == device["recommended"] else ""
@@ -144,11 +167,32 @@ class Launcher:
         if labels:
             self.mode.current(max(0, device["recommended"]))
             self.start.configure(state="normal" if self.process is None else "disabled")
-            self.status.set("Ready. Higher frame rates usually give a more responsive view.")
+            self.status.set("Ready. Higher frame rates usually give a more responsive view."
+                            + (" (USB 2.0 link: see the warning above.)" if warning else ""))
         else:
             self.mode.set("")
             self.start.configure(state="disabled")
             self.status.set("This device offers no supported YUYV, UYVY, NV12 or MJPEG modes.")
+
+    def show_link_warning(self, text):
+        self.link_warning.set(text)
+        if text:
+            self.device.pack_configure(pady=(8, 4))
+            self.link_warning_label.pack(after=self.device, anchor="w", fill="x", pady=(0, 12))
+        else:
+            self.link_warning_label.pack_forget()
+            self.device.pack_configure(pady=(8, 16))
+
+    def open_settings(self):
+        i = self.device.current()
+        if i < 0 or i >= len(self.devices) or not self.devices[i].get("open_ms2130"):
+            return
+        if self.settings_window is not None and self.settings_window.winfo_exists():
+            self.settings_window.lift()
+            return
+        import ms2130_settings
+        self.settings_window = ms2130_settings.SettingsWindow(self.root, BINARY, self.devices[i]["path"],
+                                                              self.devices[i]["name"])
 
     def launch(self, demo=False):
         if self.process is not None:
@@ -259,6 +303,8 @@ class Launcher:
                         self.select_device()
                     else:
                         self.device.set("")
+                        self.show_link_warning("")
+                        self.fw_settings.configure(state="disabled")
                         self.mode.set("")
                         self.mode["values"] = []
                         self.status.set("No accessible capture device. Check USB, close other capture apps, and ensure your user can access /dev/video*. You can still try the demo.")

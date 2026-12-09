@@ -174,7 +174,10 @@ static void probe() {
     for (auto &d : devices()) {
         if (!first) std::cout << ',';
         first=false;
-        std::cout << "{\"path\":" << json(d.path) << ",\"name\":" << json(d.name) << ",\"recommended\":" << best_mode(d.ms, d.name) << ",\"modes\":[";
+        std::string product=ms2130::usb_product(d.path);
+        std::cout << "{\"path\":" << json(d.path) << ",\"name\":" << json(d.name) << ",\"recommended\":" << best_mode(d.ms, d.name)
+            << ",\"usb_speed_mbps\":" << ms2130::usb_speed_mbps(d.path) << ",\"usb_product\":" << json(product)
+            << ",\"open_ms2130\":" << (product.rfind("open-ms2130",0)==0 ? "true" : "false") << ",\"modes\":[";
         for (size_t i=0; i<d.ms.size(); ++i) {
             auto m=d.ms[i]; if(i) std::cout << ',';
             std::cout << "{\"index\":"<<i<<",\"width\":"<<m.width<<",\"height\":"<<m.height
@@ -392,6 +395,7 @@ static void help() {
         "             [--demo] [--frames COUNT] [--probe] [--help]\n"
         "             [--audio-device NAME] [--audio-output NAME] [--volume 0..100] [--no-audio] [--mute]\n"
         "             [--kvm TARGET] [--kvm-abs] [--kvm-grab] [--no-ms2130-tune]\n"
+        "             [--ms2130-hid /dev/videoN]  (open-ms2130 HID passthrough for the launcher)\n"
         "F / double click: fullscreen   V: VSync   P: pillarbox/stretch   Esc / Q: quit\n"
         "Up / Down / mouse wheel: volume   M: mute\n"
         "KVM: --kvm udp://HOST[:5909] or --kvm serial:///dev/ttyUSB0[@9600]\n"
@@ -407,6 +411,7 @@ int main(int argc,char **argv) {
             std::string a=argv[i];
             if(a=="--help") { help(); return 0; }
             else if(a=="--probe") { probe(); return 0; }
+            else if(a=="--ms2130-hid" && i+1<argc) return ms2130::hid_passthrough(argv[i+1]);
             else if(a=="--demo") demo=true;
             else if(a=="--fullscreen") full=true;
             else if(a=="--vsync") sync=true;
