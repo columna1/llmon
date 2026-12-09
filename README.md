@@ -46,6 +46,8 @@ Mode indices come from `--probe` and may change if device capabilities change. T
 
 The window preserves aspect ratio. Its title displays measured presentation rate, time spent uploading/decoding and submitting the most recent frame (`app`), cumulative skipped/bad frames, and VSync state. If the driver provides a monotonic timestamp, `capture age` includes the time from that timestamp through the render submission. These numbers **do not measure HDMI source-to-screen latency** or the monitor's scanout. The app reports a stalled stream after two seconds, and if the capture device transiently disconnects/resets on USB, the viewer stays open and automatically reconnects video and audio in the same mode.
 
+If the capture device is on a USB 2.0 link (a USB 2.0 port, hub or cable), LLMon prints a warning and the title bar shows `USB 2.0 LINK`. A USB 2.0 link can't carry uncompressed 1080p or 720p, so the automatic choice falls back to MJPEG (open-ms2130 offers YUY2 640×480 and MJPEG up to 1080p60 there).
+
 ## Latency behavior
 
 - Requests two memory-mapped driver buffers. Drivers may allocate more; the actual count is logged.

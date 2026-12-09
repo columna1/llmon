@@ -7,6 +7,25 @@
 #include <iostream>
 #include <string>
 
+namespace ms2130 {
+// USB link speed of the device behind /dev/videoX in Mbps (480 = USB 2.0 High-Speed,
+// 5000+ = USB 3), or -1 if unknown. sysfs only, so it works for stock sticks and any UVC device.
+static inline int usb_speed_mbps(const std::string &dev_path) {
+    std::error_code ec;
+    auto sys = std::filesystem::canonical(std::filesystem::path("/sys/class/video4linux")
+                                          / std::filesystem::path(dev_path).filename() / "device", ec);
+    if (ec) return -1;
+    for (int depth = 0; depth < 4; ++depth) {
+        std::ifstream f(sys / "speed");
+        int mbps = 0;
+        if (f >> mbps && mbps > 0) return mbps;
+        if (!sys.has_parent_path() || sys == sys.parent_path()) break;
+        sys = sys.parent_path();
+    }
+    return -1;
+}
+} // namespace ms2130
+
 #ifdef LLMON_NO_LIBUSB
 namespace ms2130 {
 static inline bool tune_for_v4l2(const std::string &, int * = nullptr, int * = nullptr) { return false; }

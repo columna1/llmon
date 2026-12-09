@@ -485,11 +485,12 @@ int main(int argc,char **argv) {
         unsigned count=0,total=0,dropped=0,bad=0; bool age_valid=false,waiting=false,reconnecting=false,ms2130_tuned=false;
         int frc_restore=-1; // open-ms2130 FRC mode to put back on exit (-1 = nothing changed)
         int frc_mode=-1;    // open-ms2130 FRC mode shown in the title (1 low-latency, 0 tear-free, -1 unknown)
+        int usb_mbps=-1;    // capture link speed, checked once per (re)connect; < 5000 = USB 2.0
         std::vector<uint8_t> pattern(640*360*2);
         auto begin_reconnect = [&](const std::string &reason) {
             std::cerr << "Capture lost (" << reason << "); reconnecting...\n";
             cap.stop();
-            ms2130_tuned=false; frc_mode=-1;
+            ms2130_tuned=false; frc_mode=-1; usb_mbps=-1;
             if(audio_want && audio.active()) {
                 audio.close();
                 audio_needs_reconnect=true;
@@ -672,6 +673,15 @@ int main(int argc,char **argv) {
             if(ready) {
                 view.present(); work=now_ms()-before;
                 ++count; ++total; last_frame=now_ms(); waiting=false;
+                if(!demo && usb_mbps==-1) {
+                    usb_mbps=ms2130::usb_speed_mbps(path);
+                    if(usb_mbps>0 && usb_mbps<5000)
+                        std::cerr << "WARNING: capture device is on a USB 2.0 link (" << usb_mbps << " Mbps). "
+                                     "Uncompressed 1080p/720p is not available (MJPEG is used instead); "
+                                     "use a USB 3 port, cable and hub for YUY2. (open-ms2130 offers YUY2 "
+                                     "640x480 and MJPEG up to 1080p60 at USB 2.0.)\n";
+                    if(usb_mbps<=0) usb_mbps=-2; // unknown: don't re-check every frame
+                }
                 if(!demo && ms2130_tune && !ms2130_tuned) {
                     ms2130_tuned=true;
                     int prev=-1;
@@ -691,6 +701,7 @@ int main(int argc,char **argv) {
                 if(age_valid) s << "capture age " << age+work << " ms | ";
                 s << "app " << work << " ms | skipped " << dropped << " | bad " << bad << " | VSync " << (view.vsync ? "on" : "off");
                 if(frc_mode>=0) s << " | " << (frc_mode ? "LOW LATENCY" : "TEAR-FREE");
+                if(usb_mbps>0 && usb_mbps<5000) s << " | USB 2.0 LINK (use a USB 3 port)";
                 s << " | " << audio.status();
                 if(kvm) s << (kvm_grabbed ? " | KVM GRABBED (Right Ctrl)" : " | KVM ready (Right Ctrl)");
                 else s << " | Up/Down vol / M mute / P aspect / L latency / F full / Q quit";
