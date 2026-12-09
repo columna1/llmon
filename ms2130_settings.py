@@ -26,6 +26,7 @@ SETTINGS = [
     (0x01, "FRC buffer mode", ("Low latency (single buffer, can tear)", "Tear-free (double buffer, +1 frame)"), 4, True),
     (0x02, "Aspect ratio", ("Pillarbox / letterbox", "Stretch to fill"), 5, True),
     (0x04, "HDMI hot-plug (HPD)", ("Only while streaming (stock-like, lowest idle power)", "Always connected"), 10, True),
+    (0x05, "Inputs too fast for the output", ("Fit: store narrower, slightly softer", "Show the OUT OF RANGE screen"), 11, True),
     (0x03, "USB link at boot", ("Force USB 2.0 High-Speed (testing)", "USB 3.0 SuperSpeed capable"), 5, False),
 ]
 
@@ -62,7 +63,7 @@ class Stick:
 
     # ---- status (0xA1) and settings (0xA2) ----
     def status(self):
-        pages = [0, 1, 2, 3, 4, 8, 11, 12, 13, 14]
+        pages = [0, 1, 2, 3, 4, 8, 11, 12, 13, 14, 15, 16]
         keys = [k for k, *_ in SETTINGS] + [k | CFG_SAVED for k, *_ in SETTINGS]
         r = self.xfer([bytes([OP_STATUS, p]) for p in pages] + [bytes([OP_CONFIG, k, 0, 0]) for k in keys])
         pg = {}
@@ -91,6 +92,9 @@ class Stick:
         if pg[14] and s["proto"] >= 8:
             s.update(volume=int.from_bytes(pg[14][0:2], "little", signed=True) / 256, aud_health=pg[14][3],
                      aud_recovers=pg[14][4])
+        if pg[15] and pg[16] and s["proto"] >= 11:
+            s.update(in_state=pg[15][0], fit_flags=pg[15][1], mem_w=le(pg[15], 2, 2), sdram_load=le(pg[15], 4, 2),
+                     raw_w=le(pg[16], 0, 2), raw_h=le(pg[16], 2, 2), in_htot=le(pg[16], 4, 2))
         return s
 
     def config(self, key, value):
@@ -149,7 +153,17 @@ def describe(s):
             why = "DVI" if q == 0xFF else "AVI Q=limited" if q == 1 else "AVI Q=full" if q == 2 else (
                 "CE timing" if s["avi_vic"] > 1 else "IT timing")
             cs = f"RGB {'full' if s['rgb_full'] else 'limited'} range ({why})"
-        rows.append(("HDMI input", f"{s['in_w']}×{s['in_h']} @ {fps:.3f} Hz, {cs}, TMDS {s['clk_raw'] * 375 / 64 / 1000:.2f} MHz"))
+        iw, ih = (s["raw_w"], s["raw_h"]) if not s["in_w"] and "raw_w" in s else (s["in_w"], s["in_h"])
+        rows.append(("HDMI input", f"{iw}×{ih} @ {fps:.3f} Hz, {cs}, TMDS {s['clk_raw'] * 375 / 64 / 1000:.2f} MHz"))
+        if "in_state" in s:
+            load = f", SDRAM load {s['sdram_load']} Mpx/s" if s["sdram_load"] else ""
+            st = s["in_state"]
+            rows.append(("Input fit", {
+                1: f"full width ({s['mem_w']} px stored{load})",
+                2: f"fitted: stored {s['mem_w']} px wide (slightly softer) to fit the SDRAM bandwidth{load}",
+                3: f"OUT OF RANGE: unsupported input size {s['raw_w']}×{s['raw_h']}",
+                4: f"OUT OF RANGE: too fast for this output mode{load}",
+            }.get(st, "—")))
         rate = s["audio_rate"]
         note = " (unsupported: the MS2130 only takes ≤ 48 kHz)" if rate > 48000 else " (resampled to 48 kHz)" if rate != 48000 else ""
         rows.append(("HDMI audio", f"{rate} Hz{note}"))
@@ -164,7 +178,8 @@ def describe(s):
     i = max(0, s["frame"] - 1)
     w, h = UVC_SIZES[i] if s["proto"] >= 9 and i < 11 else (0, 0)
     fps = 1e7 / s["interval"] if s["interval"] else 0
-    state = ("streaming the NO SIGNAL screen" if f & 0x10 else "streaming live") if f & 8 else "idle"
+    screen = "OUT OF RANGE" if s.get("fit_flags", 0) & 2 else "NO SIGNAL"
+    state = (f"streaming the {screen} screen" if f & 0x10 else "streaming live") if f & 8 else "idle"
     rows.append(("UVC output", f"{'MJPEG' if s['fmt'] == 2 else 'YUY2'} {w}×{h} @ {fps:.2f} fps, {state}, "
                                f"{'pillarbox' if f & 0x80 else 'stretch'}"))
     rows.append(("FRC mode", "low latency (single buffer)" if s["low_latency"] else "tear-free (double buffer)"))
@@ -323,6 +338,9 @@ class SettingsWindow(tk.Toplevel):
                  "HDMI hot-plug: “Only while streaming” makes the source drop the display ~3 s after the last video or "
                  "audio stream stops (idle ~35 mA instead of ~100 mA); each stream start then waits for the source to "
                  "modeset (~1–4 s of NO SIGNAL), and status can't see the input while idle.\n"
+                 "Inputs too fast for the output: a fast input into a fast output mode (e.g. 1080p at 75–120 Hz into "
+                 "1080p60) exceeds the stick's SDRAM bandwidth. “Fit” stores it narrower (the Status tab shows the "
+                 "width); otherwise the OUT OF RANGE screen shows. Unsupported input sizes always show OUT OF RANGE.\n"
                  "USB link at boot: takes effect at the next replug; for testing the USB 2.0 path on a USB 3 port.")
         ttk.Label(f, text=notes, style="Muted.TLabel", wraplength=820, justify="left").grid(
             row=len(SETTINGS) + 1, column=0, columnspan=3, sticky="w", pady=(18, 10))

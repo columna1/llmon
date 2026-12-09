@@ -101,6 +101,22 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(rows["Hot-plug (HPD)"], "high, only while streaming")
         self.assertIn("YUY2 1920×1080 @ 60.00 fps, streaming live", rows["UVC output"])
         self.assertIn("git 1234abcd", rows["Firmware"])
+        self.assertNotIn("Input fit", rows)
+
+    def test_status_out_of_range(self):
+        s = {"proto": 11, "flags": 0x01 | 0x20 | 0x08 | 0x10, "in_w": 0, "in_h": 0, "cs": 0, "ticks": 800000,
+             "clk_raw": 40550, "audio_rate": 48000, "mute": 0, "audio_alt": 0, "fmt": 2, "frame": 1,
+             "interval": 166666, "uid_valid": 1, "low_latency": 0, "build_flags": 0, "edid_flags": 0x20,
+             "cfg": {}, "in_state": 3, "fit_flags": 0x03, "mem_w": 1920, "sdram_load": 0,
+             "raw_w": 5120, "raw_h": 1440, "in_htot": 5280}
+        rows = dict(S.describe(s))
+        self.assertIn("5120×1440 @ 30.000 Hz", rows["HDMI input"])
+        self.assertEqual(rows["Input fit"], "OUT OF RANGE: unsupported input size 5120×1440")
+        self.assertIn("streaming the OUT OF RANGE screen", rows["UVC output"])
+        s.update(in_w=1920, in_h=1080, in_state=2, fit_flags=0x01, mem_w=1654, sdram_load=290, flags=0x01 | 0x20 | 0x08)
+        rows = dict(S.describe(s))
+        self.assertIn("stored 1654 px wide", rows["Input fit"])
+        self.assertIn("streaming live", rows["UVC output"])
 
 
 if __name__ == "__main__":
