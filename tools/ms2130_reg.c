@@ -360,7 +360,9 @@ static void vid_state(const char *dir) {
                                       "_settings_dbg_state", "_settings_dbg_next_slot", "_settings_dbg_erases",
                                       "_settings_dbg_write_errs", "_hdmi_dbg_avi_q", "_hdmi_dbg_avi_vic",
                                       "_vid_dbg_flushes", "_vid_dbg_flush_ms", "_vid_dbg_pwr_save",
-                                      "_vid_dbg_pwr_gated", "_vid_dbg_pwr_downs", "_aud_dbg_recovers" };
+                                      "_vid_dbg_pwr_gated", "_vid_dbg_pwr_downs", "_aud_dbg_recovers",
+                                      "_hdmi_dbg_hpd_policy", "_hdmi_dbg_hpd_level", "_hdmi_dbg_hpd_idle",
+                                      "_hdmi_dbg_hpd_raises", "_hdmi_dbg_hpd_hold" };
         printf("\n=== firmware vars (from %s; must match the flashed build) ===\n", dir);
         build_check(dir);
         for (unsigned i = 0; i < sizeof syms / sizeof syms[0]; i++) {
