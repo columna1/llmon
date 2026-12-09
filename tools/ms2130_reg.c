@@ -356,14 +356,16 @@ static void vid_state(const char *dir) {
                                       "_hdmi_locked", "_stream_active", "_wd_recover_phase",
                                       "_ep7_start_pending", "_dwc3_dbg_cmd_timeouts", "_dwc3_dbg_to_ep",
                                       "_dwc3_dbg_to_cmd", "_dwc3_dbg_max_ep", "_dwc3_dbg_max_cmd",
-                                      "_dwc3_dbg_max_polls", "_vid_dbg_start_trb", "_vid_dbg_start_cnt", "_aud_dbg_end_timeouts", "_audio_streaming" };
+                                      "_dwc3_dbg_max_polls", "_vid_dbg_start_trb", "_vid_dbg_start_cnt", "_aud_dbg_end_timeouts", "_audio_streaming",
+                                      "_settings_dbg_state", "_settings_dbg_next_slot", "_settings_dbg_erases",
+                                      "_settings_dbg_write_errs" };
         printf("\n=== firmware vars (from %s; must match the flashed build) ===\n", dir);
         build_check(dir);
         for (unsigned i = 0; i < sizeof syms / sizeof syms[0]; i++) {
             uint16_t a; uint8_t v = 0;
             if (sym_lookup(dir, syms[i], &a) < 0) { printf("  %-22s (not in map)\n", syms[i] + 1); continue; }
             ms_read_reg(a, &v);
-            if (strcmp(syms[i], "_dwc3_dbg_max_polls") == 0) {
+            if (strcmp(syms[i], "_dwc3_dbg_max_polls") == 0 || strcmp(syms[i], "_settings_dbg_next_slot") == 0) {
                 uint8_t hi = 0;
                 ms_read_reg((uint16_t)(a + 1), &hi);
                 printf("  %-22s @%04X = %u\n", syms[i] + 1, a, v | (hi << 8));
