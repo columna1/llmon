@@ -5,7 +5,7 @@ The MS2130's DDC EDID RAM holds 256 bytes: an EDID 1.3 base block and one CTA-86
 build() writes the same structure as the firmware's built-in table and open-ms2130-ctl's presets
 (base block with established/standard timings, up to two detailed timings, name and range
 limits; CTA extension with a Video Data Block, 2-channel LPCM audio, a VCDB with QS = 1 and an
-HDMI VSDB). parse() maps any EDID back onto that model and reports whether it round-trips, so
+HDMI VSDB; optionally BT.2020 Colorimetry + HDR Static Metadata). parse() maps any EDID back onto that model and reports whether it round-trips, so
 the editor can say when a loaded EDID holds things it doesn't model.
 """
 import shutil
@@ -96,10 +96,12 @@ class EdidConfig:
     ycbcr: bool = True       # advertise YCbCr 4:4:4 and 4:2:2 input
     width_mm: int = 600
     height_mm: int = 340
+    hdr: bool = False        # BT.2020 Colorimetry + HDR Static Metadata (SDR, PQ, HLG). Never deep colour:
+                             # the MS2130 garbles 10/12-bit input, so HDR arrives as 8-bit / 4:2:2
 
     def copy(self):
         return EdidConfig(self.name, self.serial, self.preferred, set(self.modes), set(self.audio_rates),
-                          self.qs, self.ycbcr, self.width_mm, self.height_mm)
+                          self.qs, self.ycbcr, self.width_mm, self.height_mm, self.hdr)
 
 
 # Same intent as open-ms2130-ctl's presets ("edid presets")
@@ -114,6 +116,9 @@ PRESETS = {
                                             modes={"640x480", "720p60", "720p120"}),
     "4:3 retro / BIOS": EdidConfig(name="OMS 4x3", serial=5, preferred="1024x768", width_mm=400, height_mm=300,
                                    modes={"640x480", "800x600", "1024x768", "480p"}),
+    "HDR (PQ/HLG, BT.2020; splitters, HyperHDR)": EdidConfig(
+        name="OMS HDR", serial=6, hdr=True,
+        modes={"640x480", "720p60", "720p50", "1080p60", "1080p50", "1080p30", "1080p24", "2160p30"}),
 }
 
 
@@ -227,6 +232,9 @@ def build(cfg: EdidConfig) -> bytes:
         blocks += bytes([0x23, 0x09, mask, 0x01])       # 2ch LPCM, 16-bit
         blocks += bytes([0x83, 0x01, 0x00, 0x00])       # speakers FL/FR
     blocks += bytes([0xE2, 0x00, (0x40 if cfg.qs else 0) | 0x0A])  # VCDB: QS, IT + CE underscanned
+    if cfg.hdr:
+        blocks += bytes([0xE3, 0x05, 0xC0, 0x00])       # Colorimetry: BT.2020 RGB + YCC
+        blocks += bytes([0xE3, 0x06, 0x0D, 0x01])       # HDR Static Metadata: SDR, PQ, HLG; type 1
     hvics = [m.hdmi_vic for m in modes if m.hdmi_vic]
     max_tmds = max(33, -(-max(t.pclk_khz for t in ts) // 5000))
     vsdb = bytes([0x03, 0x0C, 0x00, 0x10, 0x00, 0x00, max_tmds])
@@ -316,9 +324,15 @@ def parse(e):
                             notes.append("Audio rates above 48 kHz dropped: the MS2130 can't capture them")
             elif tag == 7 and n >= 2 and body[0] == 0:    # Video Capability Data Block
                 cfg.qs = bool(body[1] & 0x40)
-            elif tag == 3 and n >= 3 and bytes(body[:3]) == b"\x03\x0c\x00" and n >= 8 and body[5] & 0x20:
-                hlen = body[7] >> 5
-                for hv in body[8:8 + hlen]:
+            elif tag == 7 and n >= 2 and body[0] == 6:    # HDR Static Metadata Data Block
+                cfg.hdr = True
+            elif tag == 3 and n >= 3 and bytes(body[:3]) == b"\x03\x0c\x00":   # HDMI VSDB
+                if n >= 6 and body[5] & 0x70:
+                    notes.append("Deep colour (10/12-bit) dropped: the MS2130 shows 10/12-bit input garbled")
+                # byte 8 (body[7]) bit 5 = HDMI_Video_present, then 3D flags, VIC/3D lengths, VICs
+                # (only when no latency fields precede them, as build() writes it)
+                hlen = body[9] >> 5 if n >= 10 and body[7] & 0x20 and not body[7] & 0xC0 else 0
+                for hv in body[10:10 + hlen]:
                     key = next((m.key for m in CATALOG if m.hdmi_vic == hv), None)
                     if key:
                         cfg.modes.add(key)
@@ -355,7 +369,8 @@ def summary(e):
              "Audio      : " + (", ".join({32: "32", 44: "44.1", 48: "48"}[r] for r in sorted(cfg.audio_rates)) + " kHz LPCM stereo"
                                 if cfg.audio_rates else "none"),
              f"RGB range  : {'selectable (sources send AVI Q)' if cfg.qs else 'not selectable'}",
-             f"YCbCr      : {'4:4:4 + 4:2:2 offered' if cfg.ycbcr else 'RGB only'}"]
+             f"YCbCr      : {'4:4:4 + 4:2:2 offered' if cfg.ycbcr else 'RGB only'}",
+             f"HDR        : {'PQ + HLG, BT.2020 (8-bit, no tone mapping)' if cfg.hdr else 'not offered'}"]
     return "\n".join(lines + notes)
 
 

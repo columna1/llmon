@@ -15,8 +15,10 @@ import ms2130_edid as E
 OP_STATUS, OP_CONFIG, OP_EDID = 0xA1, 0xA2, 0xA3
 CFG_SAVED, CFG_RESET = 0x80, 0xFE
 SAVE_TIMEOUT_MS = 3000  # a save may erase a 4 KB flash sector
+# bFrameIndex 1..11 (status protocol >= 9), 12..14 (protocol >= 12: small ambilight sizes)
 UVC_SIZES = [(1920, 1080), (1600, 1200), (1360, 768), (1280, 1024), (1280, 960), (1280, 720),
-             (1024, 768), (800, 600), (720, 576), (720, 480), (640, 480)]
+             (1024, 768), (800, 600), (720, 576), (720, 480), (640, 480),
+             (640, 360), (384, 216), (320, 240)]
 CS_NAMES = ["RGB", "YCbCr 4:2:2", "YCbCr 4:4:4", "YCbCr 4:2:0"]
 EDID_SOURCES = ["built-in", "uploaded (until replug)", "saved custom (loaded at boot)"]
 SAVE_ERRORS = {1: "no settings store (flash smaller than 128 KB)", 2: "flash write/verify failed", 3: "unknown field"}
@@ -176,7 +178,7 @@ def describe(s):
         rows.append(("Hot-plug (HPD)", ("high" if ef & 0x20 else "low: the source sees no display") + ", " +
                      ("only while streaming" if ef & 0x10 else "always connected")))
     i = max(0, s["frame"] - 1)
-    w, h = UVC_SIZES[i] if s["proto"] >= 9 and i < 11 else (0, 0)
+    w, h = UVC_SIZES[i] if s["proto"] >= 9 and i < (14 if s["proto"] >= 12 else 11) else (0, 0)
     fps = 1e7 / s["interval"] if s["interval"] else 0
     screen = "OUT OF RANGE" if s.get("fit_flags", 0) & 2 else "NO SIGNAL"
     state = (f"streaming the {screen} screen" if f & 0x10 else "streaming live") if f & 8 else "idle"
@@ -410,6 +412,7 @@ class SettingsWindow(tk.Toplevel):
         self.v_modes = {m.key: tk.BooleanVar(value=True) for m in E.CATALOG}
         self.v_audio = {r: tk.BooleanVar(value=True) for r in (32, 44, 48)}
         self.v_ycbcr = tk.BooleanVar(value=True)
+        self.v_hdr = tk.BooleanVar(value=False)
         r = ttk.Frame(form)
         r.pack(fill="x")
         ttk.Label(r, text="Monitor name").grid(row=0, column=0, sticky="w")
@@ -435,8 +438,10 @@ class SettingsWindow(tk.Toplevel):
             ttk.Checkbutton(a, text=text, variable=self.v_audio[rate], command=self._form_changed).pack(side="left", padx=(0, 10))
         ttk.Checkbutton(form, text="Offer YCbCr 4:4:4 / 4:2:2 input (otherwise RGB only)", variable=self.v_ycbcr,
                         command=self._form_changed).pack(anchor="w", pady=(8, 0))
+        ttk.Checkbutton(form, text="Offer HDR (PQ / HLG, BT.2020) for HDR sources and splitters; no tone mapping",
+                        variable=self.v_hdr, command=self._form_changed).pack(anchor="w", pady=(4, 0))
         ttk.Label(form, text="Always set: 640×480 (required by HDMI) and selectable RGB range (the firmware reads "
-                             "the source's AVI range bits).\nAudio above 48 kHz isn't offered: the MS2130 can't capture it.",
+                             "the source's AVI range bits).\nAudio above 48 kHz and 10/12-bit deep colour aren't offered: the MS2130 can't capture them.",
                   style="Muted.TLabel", wraplength=500, justify="left").pack(anchor="w", pady=(8, 0))
         for var in [self.v_name, self.v_serial]:
             var.trace_add("write", lambda *_: self._form_changed())
@@ -467,7 +472,8 @@ class SettingsWindow(tk.Toplevel):
         except ValueError:
             raise ValueError("Serial must be a number")
         return E.EdidConfig(name=self.v_name.get()[:13], serial=serial, preferred=pref, modes=modes | {pref},
-                            audio_rates={r for r, v in self.v_audio.items() if v.get()}, ycbcr=self.v_ycbcr.get())
+                            audio_rates={r for r, v in self.v_audio.items() if v.get()}, ycbcr=self.v_ycbcr.get(),
+                            hdr=self.v_hdr.get())
 
     def _set_form(self, cfg, origin):
         self.loading_form = True
@@ -479,6 +485,7 @@ class SettingsWindow(tk.Toplevel):
         for r, v in self.v_audio.items():
             v.set(r in cfg.audio_rates)
         self.v_ycbcr.set(cfg.ycbcr)
+        self.v_hdr.set(cfg.hdr)
         self.loading_form = False
         if origin == "preset":
             self.edid_bytes = None

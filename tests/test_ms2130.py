@@ -43,7 +43,8 @@ class EdidTests(unittest.TestCase):
         for i in range(40 if HAVE_EDID_DECODE else 300):
             sel = set(rng.sample(keys, rng.randint(1, len(keys))))
             cfg = E.EdidConfig(name=f"T{i}", serial=100 + i, preferred=rng.choice(sorted(sel)), modes=sel,
-                               audio_rates=set(rng.sample([32, 44, 48], rng.randint(0, 3))), ycbcr=rng.random() < .5)
+                               audio_rates=set(rng.sample([32, 44, 48], rng.randint(0, 3))), ycbcr=rng.random() < .5,
+                               hdr=rng.random() < .5)
             with self.subTest(i=i):
                 self.check(cfg)
 
