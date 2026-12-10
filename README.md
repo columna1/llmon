@@ -1,109 +1,169 @@
 # LLMon
 
-A native Linux USB capture viewer built for a responsive live preview. The desktop launcher selects your capture card and video mode; the C++ viewer sends frames directly from V4L2 to SDL textures. Python handles only the launcher, never video frames.
+**A low-latency viewer for USB HDMI capture cards on Linux.**
 
-## Run
+LLMon shows what your capture card sees with as little delay as possible. A small C++ viewer moves frames straight from V4L2 into SDL textures and always shows the newest frame, never a backlog. A Python/Tk launcher picks the card, mode and audio, but no video passes through it. LLMon also plays the card's audio, can forward your keyboard and mouse to the captured machine (KVM), and has a settings window for sticks that run the [open-ms2130](https://github.com/columna1/open-ms2130) firmware.
+
+![LLMon showing a 1080p60 capture, with live stats in the title bar](docs/screenshots/viewer.jpg)
+
+## Features
+
+- **Latest frame only.** Two driver buffers, finished frames are drained, and the newest one is shown. The capture buffer goes back to the driver as soon as the texture upload is done.
+- **No conversion step for raw video.** YUYV, UYVY and NV12 are uploaded as YUV textures. MJPEG is decoded on one thread, with no decoder queue.
+- **VSync off by default**, with a toggle (`V`) when you'd rather avoid tearing.
+- **Low-latency audio**: 48 kHz stereo through SDL with about 21 ms of buffering. Audio runs separately from video, and volume and mute work while the viewer runs.
+- **Live stats in the title bar**: presentation rate, capture age, time spent in the app, skipped/bad frames.
+- **Survives USB hiccups.** If the card resets or briefly disconnects, the viewer stays open and reconnects in the same mode.
+- **KVM passthrough** over the LAN (Linux/Windows agent) or a CH9329 USB HID adapter.
+- **open-ms2130 integration**: switch between low-latency and tear-free FRC, see the HDMI input status, change settings and edit the EDID.
+
+## Quick start
 
 ```sh
 ./run.sh
 ```
 
-The first launch compiles the viewer. Choose **USB3.0 UHD**, select a mode, and click **Open live view**. Audio defaults to matching the capture card's name and plays through your desktop's default speakers/headphones. Select a specific input under **Capture audio** if automatic matching cannot find it, or choose **Off**. **Try demo** runs without hardware and is silent. Refresh rescans devices after connecting a card.
+![The LLMon launcher](docs/screenshots/launcher.png)
 
-The volume slider and **Mute** checkbox work while the viewer runs. They control only LLMon playback, not your system volume or the card's recording gain. Initial volume is 70%. In-viewer adjustments update the launcher's slider as well. Close and reopen the viewer to change the capture audio source.
+The first launch compiles the viewer. Pick your capture device, check the recommended video mode and click **Open live view**. **Try demo** shows a test pattern (no sound) and needs no hardware. **Refresh** rescans after you plug in a card.
 
-Dependencies: a C++17 compiler, Make, pkg-config, SDL2 development files (2.0.18 or newer), FFmpeg development files (`libavcodec`, `libavutil`, `libswscale`), Python 3 and Tkinter. They are present in the development environment. On Debian/Ubuntu:
+- **Video mode**: the recommendation favors frame rate (scored up to 120 fps), then 1080p (it avoids anything above 1080p, such as 4K, by default), then uncompressed formats over MJPEG at similar sizes. You can pick any other mode.
+- **Capture audio**: by default LLMon uses the audio input whose name matches the capture card. It never falls back to an unrelated microphone. Pick an input yourself if matching fails, or choose **Off**.
+- **Audio output** is your desktop's default device unless you choose another.
+- **Volume / Mute** set LLMon's playback only, not your system volume or the card's recording gain. They work while the viewer runs and follow changes made in the viewer. The starting volume is 70%. To change the capture audio source, close and reopen the viewer.
+
+### Dependencies
+
+A C++17 compiler, Make, pkg-config, SDL2 (2.0.18 or newer), FFmpeg (`libavcodec`, `libavutil`, `libswscale`), libusb 1.0, Python 3 and Tkinter. On Debian/Ubuntu:
 
 ```sh
-sudo apt install build-essential pkg-config libsdl2-dev libavcodec-dev libavutil-dev libswscale-dev python3-tk
+sudo apt install build-essential pkg-config libsdl2-dev libavcodec-dev libavutil-dev \
+                 libswscale-dev libusb-1.0-0-dev python3-tk
 ```
 
-For a direct launch without the selector:
+`make` builds `build/llmon`, and `run.sh` runs `make` for you.
+
+## Command line
+
+You can skip the launcher and run the viewer directly:
 
 ```sh
+./run.sh --probe                     # JSON: devices, their modes, audio inputs and serial ports
 ./run.sh --device /dev/video0 --fullscreen
-./run.sh --probe                     # JSON: accessible devices and enumerated modes
 ./run.sh --device /dev/video0 --mode 3
-./run.sh --device /dev/video0 --volume 50
+./run.sh --device /dev/video0 --volume 50 --mute
 ./run.sh --device /dev/video0 --audio-device 'USB3.0 UHD Analog Stereo'
 ./run.sh --device /dev/video0 --audio-output 'Headphones'
 ./run.sh --device /dev/video0 --no-audio
+./run.sh --device /dev/video0 --vsync
 ./run.sh --demo
 ```
 
-Mode indices come from `--probe` and may change if device capabilities change. The viewer checks the format and frame rate negotiated by the driver and prints them to stderr. The automatic recommendation prioritizes frame rate (up to 120 fps for scoring), then 1080p (avoiding >1080p such as 4K by default), and prefers uncompressed formats at similar resolutions. You can choose another resolution in the launcher. Continuous size/interval devices show representative sizes and their fastest enumerated interval; unusual devices may require additional format support.
+Mode indices come from `--probe` and can change if the device's capabilities change. The viewer prints the format and frame rate the driver actually agreed to on stderr. For devices that report a continuous range of sizes and intervals, LLMon offers a few representative sizes, each at the fastest interval the device lists. Unusual devices may need more format support.
+
+`--probe` lists the exact audio device names in `audio_devices`. Use those names with `--audio-device`.
 
 ## Controls
 
 | Key | Action |
 | --- | --- |
-| F or double click | Toggle fullscreen |
-| V | Toggle VSync (off by default) |
-| Up / Down, + / −, mouse wheel | Adjust playback volume by 5% |
-| M | Toggle mute |
-| L | open-ms2130 only: toggle the stick's FRC between low-latency single-buffer (default while LLMon runs) and tear-free double-buffer (+1 frame). LLMon restores the previous mode on exit. The title bar shows `LOW LATENCY` or `TEAR-FREE`. |
-| Q or Esc | Close viewer |
+| `F` or double click | Toggle fullscreen |
+| `V` | Toggle VSync (off by default) |
+| `Up` / `Down`, `+` / `−`, mouse wheel | Playback volume ±5% |
+| `M` | Toggle mute |
+| `P` | open-ms2130: pillarbox ↔ stretch |
+| `L` | open-ms2130: switch the stick's FRC between low-latency single buffer (the default while LLMon runs) and tear-free double buffer (+1 frame). LLMon restores the previous mode when it exits. The title bar shows `LOW LATENCY` or `TEAR-FREE`. |
+| `Right Ctrl` or `Ctrl+Alt+G` | Grab / release keyboard and mouse for KVM |
+| `Q` or `Esc` | Close the viewer |
 
-The window preserves aspect ratio. Its title displays measured presentation rate, time spent uploading/decoding and submitting the most recent frame (`app`), cumulative skipped/bad frames, and VSync state. If the driver provides a monotonic timestamp, `capture age` includes the time from that timestamp through the render submission. These numbers **do not measure HDMI source-to-screen latency** or the monitor's scanout. The app reports a stalled stream after two seconds, and if the capture device transiently disconnects/resets on USB, the viewer stays open and automatically reconnects video and audio in the same mode.
+The window keeps the video's aspect ratio. The title bar shows:
 
-If the capture device is on a USB 2.0 link (a USB 2.0 port, hub or cable), the launcher shows a warning under the device list, the viewer prints one, and the title bar shows `USB 2.0 LINK`. A USB 2.0 link can't carry uncompressed 1080p or 720p, so the automatic choice falls back to MJPEG (open-ms2130 offers YUY2 640×480 and MJPEG up to 1080p60 there).
+```
+LLMon | 1920x1080 | 60.9 fps | capture age 17.3 ms | app 1.2 ms | skipped 1 | bad 0 | VSync off | LOW LATENCY | audio off
+```
+
+- **fps** is the measured presentation rate.
+- **capture age** is the time from the driver's monotonic timestamp to the render submission, shown when the driver provides that timestamp.
+- **app** is the time spent uploading or decoding and submitting the last frame.
+- **skipped / bad** are running totals of dropped and corrupt frames.
+
+These numbers **don't measure HDMI-source-to-screen latency** or your monitor's scanout. After two seconds without frames, the viewer reports a stalled stream.
+
+### USB 2.0 links
+
+If the card is on a USB 2.0 link (USB 2.0 port, hub or cable), the launcher shows a warning, the viewer prints one, and the title bar shows `USB 2.0 LINK`. USB 2.0 can't carry uncompressed 720p or 1080p, so the automatic choice falls back to MJPEG. On USB 2.0, open-ms2130 offers YUY2 at 640×480 and MJPEG up to 1080p60.
 
 ## open-ms2130 settings
 
-When the selected card runs the [open-ms2130](https://github.com/columna1/open-ms2130) firmware (USB product string `open-ms2130`), the launcher's **open-ms2130 settings…** button opens a window with three tabs. It works while the viewer runs.
+If the selected card runs the [open-ms2130](https://github.com/columna1/open-ms2130) firmware (USB product string `open-ms2130`), the launcher's **open-ms2130 settings…** button opens a window with three tabs. The window works while the viewer is running.
 
-- **Status**: HDMI input mode, exact refresh rate and RGB range, input fit (full width, fitted, or OUT OF RANGE and why), HDMI audio rate, hot-plug state, UVC output, FRC mode, UAC state, EDID source, USB link speed and firmware build, refreshed every 1.5 s.
-- **Settings**: FRC buffer mode (low latency / tear-free), pillarbox or stretch, HDMI hot-plug policy (always connected / only while streaming), inputs too fast for the output mode (fit them narrower / show OUT OF RANGE) and USB 2.0 forcing. Each has a live value and a boot default saved in the stick's flash, plus **Reset all boot defaults**. Settings that the connected firmware doesn't support are greyed out.
-- **EDID**: an editor for the EDID the stick shows to the HDMI source. Start from a preset, the stick's live EDID or a `.bin` file (for example one dumped from your monitor). Then set the monitor name, the preferred mode, the offered modes (only timings the firmware can capture, 480p up to 4K30) and the audio rates. It writes the same structure as the firmware's built-in EDID: 640×480 and a selectable RGB range are always included. Each change is checked with `edid-decode --check` when it's installed, and the decode and hex dump are shown. An EDID from a file that the form can't represent is used byte for byte until you edit a field. **Apply to stick** loads it live and pulses hot-plug so the source renegotiates; **Apply and save for boot** also keeps it across replugs. **Built-in EDID** goes back to the firmware's own.
+| Status | Settings |
+| --- | --- |
+| ![Status tab](docs/screenshots/settings-status.png) | ![Settings tab](docs/screenshots/settings-settings.png) |
 
-The window talks to the stick through `llmon --ms2130-hid /dev/videoN`: an 8-byte HID request/response passthrough on stdin/stdout that uses the same libusb access as the viewer. It holds the HID interface only for each short batch, so the viewer, `open-ms2130-ctl` and `ms2130_reg` keep working.
+- **Status** refreshes every 1.5 s. It shows the HDMI input mode with its exact refresh rate and RGB range, and the input fit: full width, fitted, or OUT OF RANGE and why. It also shows the HDMI audio rate, hot-plug state, UVC output, FRC mode, UAC state, EDID source, USB link speed and firmware build.
+- **Settings** has the FRC buffer mode (low latency / tear-free) and pillarbox or stretch. It also has the HDMI hot-plug policy (always connected, or only while streaming) and what to do with inputs too fast for the output mode (fit them narrower, or show OUT OF RANGE). The last setting forces a USB 2.0 link for testing. Each setting has a live value and a boot default stored in the stick's flash. **Reset all boot defaults** clears the saved defaults. Settings the connected firmware doesn't support are greyed out.
 
-## Latency behavior
+![EDID tab](docs/screenshots/settings-edid.png)
 
-- Requests two memory-mapped driver buffers. Drivers may allocate more; the actual count is logged.
-- Drains already completed frames and displays the newest, rather than replaying a backlog.
-- Uploads YUYV/UYVY/NV12 directly as YUV textures. Respects driver row strides.
-- Decodes independent MJPEG frames with one decoder thread, avoiding a decoder thread queue. Other JPEG pixel layouts are converted to YUV420.
-- Returns the capture buffer after texture upload, before presentation.
-- Disables application VSync by default. The desktop compositor or graphics driver may still synchronize presentation. VSync can reduce tearing at the cost of waiting for refresh.
-- Captures and plays 48 kHz stereo audio on SDL's audio callback threads, independently of video processing. Requests 256-frame callbacks (about 5.3 ms each), with a fixed audio bridge of about 21 ms. If a backend negotiates larger callbacks, the bridge accommodates at least one full callback. The actual callback sizes are logged. Old samples are discarded on overflow; missing samples play as silence. Muting keeps consuming audio so unmuting resumes live sound.
-- No recording, network transport or video playback queue.
+- **EDID** edits the EDID the stick shows to the HDMI source. Start from a preset, the stick's live EDID, or a `.bin` file (for example one dumped from your monitor). Then set the monitor name, preferred mode, offered modes, audio rates, YCbCr and HDR. Only timings the firmware can capture are offered, from 480p up to 4K30. The editor writes the same structure as the firmware's built-in EDID, which always includes 640×480 and a selectable RGB range. If `edid-decode` is installed, each change is checked with `edid-decode --check`, and you see the decoded text and a hex dump. An EDID loaded from a file that the form can't represent is used byte for byte until you edit a field.
+  - **Apply to stick** loads the EDID live and pulses hot-plug so the source renegotiates.
+  - **Apply and save for boot** also keeps it across replugs.
+  - **Built-in EDID** goes back to the firmware's own EDID.
 
-The capture card's internal HDMI processing, USB transfer, desktop compositor and monitor still contribute latency. There is no defensible fixed millisecond guarantee without measuring the physical setup. Uncompressed formats avoid JPEG decoding but consume more USB bandwidth; MJPEG can be faster on bandwidth-limited cards. Compare modes on your actual device. Audio devices, the desktop audio server and output hardware add their own buffering. Audio and video run independently to minimize delay; this app does not delay video to enforce audio/video synchronization.
+The window talks to the stick through `llmon --ms2130-hid /dev/videoN`, which passes 8-byte HID requests and responses over stdin/stdout. It uses the same libusb access as the viewer. It holds the HID interface only for each short batch of requests, so the viewer, `open-ms2130-ctl` and `ms2130_reg` keep working alongside it.
 
-Audio discovery uses the audio devices available to SDL in your desktop session. `--probe` includes their exact names in `audio_devices`; use those names with `--audio-device`. Automatic matching does not fall back to an unrelated microphone. If audio cannot open, the viewer reports the error and continues displaying video. There are no additional build dependencies for audio.
-
-Implementation references: [Linux V4L2 buffer/timestamp documentation](https://www.kernel.org/doc/html/v4.11/media/uapi/v4l/buffer.html), [SDL VSync control](https://wiki.libsdl.org/SDL2/SDL_RenderSetVSync), and [SDL audio callback/device configuration](https://wiki.libsdl.org/SDL2/SDL_OpenAudioDevice).
-
-## Device access
-
-Run the app in your Linux desktop session with access to `/dev/video*`. Close OBS, browser camera previews, or other software using the card. A launcher that finds no device can mean the node is hidden in a container/sandbox, insufficient device permissions, or a disconnected card. A metadata-only V4L2 node is intentionally excluded. The launcher does not modify permissions or require root.
-
-The development workspace can see the card's sysfs identity and ALSA audio identity (`USB3.0 UHD`) but does not expose its device nodes or desktop display/audio sockets. Live hardware capture and listening therefore require verification in the host desktop session.
+While it runs, the viewer switches an open-ms2130 stick to low-latency FRC and restores the previous mode when it exits. `--no-ms2130-tune` turns this off.
 
 ## KVM input passthrough
 
-LLMon can forward keyboard and mouse input to the captured machine with two pluggable backends:
+LLMon can forward your keyboard and mouse to the captured machine, through either of two backends:
 
-1. **LAN UDP agent (`kvm_agent.py`)** — zero extra hardware, works on **Linux** (`/dev/uinput`) and **Windows** (`SendInput` hardware scan codes for games):
+1. **LAN UDP agent (`kvm_agent.py`)**: needs no extra hardware. It works on **Linux** (`/dev/uinput`) and **Windows** (`SendInput` with hardware scan codes, so games see real keys).
    ```sh
    # On the target machine (Linux needs /dev/uinput permission or sudo):
    python3 kvm_agent.py --port 5909
 
-   # On your host machine:
+   # On the machine running LLMon:
    ./run.sh --device /dev/video0 --kvm udp://192.168.1.50:5909
    ```
-2. **Hardware USB HID adapter (CH9329)** — BIOS/UEFI-level KVM with zero target software:
+2. **USB HID adapter (CH9329)**: works at BIOS/UEFI level and needs no software on the target.
    ```sh
    ./run.sh --device /dev/video0 --kvm serial:///dev/ttyUSB0@9600
    ```
 
-Add `--kvm-abs` for absolute mouse positioning (desktop/VNC feel) or omit it for relative mouse grab (3D games). Click the viewer or press **Right Ctrl** (or **Ctrl+Alt+G**) to grab/release keyboard & mouse; releasing automatically sends `release_all` so keys never stick.
+Add `--kvm-abs` for absolute mouse positioning (feels like a desktop or VNC). Leave it off for a grabbed relative mouse (3D games). Click the viewer or press **Right Ctrl** (or **Ctrl+Alt+G**) to grab or release the keyboard and mouse. `--kvm-grab` starts with them grabbed. Releasing sends `release_all`, so keys never get stuck. You can also choose the KVM target in the launcher.
 
-## Verification
+## How it keeps latency low
+
+- Requests two memory-mapped driver buffers. Drivers may allocate more, and the viewer logs the actual count.
+- Drains frames that have already finished and shows the newest, rather than replaying a backlog.
+- Uploads YUYV/UYVY/NV12 directly as YUV textures and respects driver row strides.
+- Decodes each MJPEG frame on a single decoder thread, so frames don't wait in a decoder queue. JPEGs with other pixel layouts are converted to YUV420.
+- Returns the capture buffer to the driver after the texture upload, before presenting.
+- Leaves application VSync off. Your compositor or graphics driver may still sync presentation.
+- Runs audio on SDL's callback threads, separate from video. It asks for 256-frame callbacks (about 5.3 ms) with a fixed bridge of about 21 ms. If the backend picks larger callbacks, the bridge grows to hold at least one, and the viewer logs the actual callback sizes. On overflow, old samples are dropped. Missing samples play as silence. While muted, audio is still consumed, so unmuting resumes live sound.
+- Has no recording, network transport or video playback queue.
+
+The card's own HDMI processing, the USB transfer, your compositor and your monitor still add latency. No fixed millisecond figure holds without measuring your physical setup. Uncompressed formats skip JPEG decoding but use more USB bandwidth. MJPEG can be faster on cards with limited bandwidth, so compare modes on your own device. Audio devices, the desktop audio server and the output hardware add their own buffering. LLMon doesn't delay video to keep audio and video in sync.
+
+References: [V4L2 buffers and timestamps](https://www.kernel.org/doc/html/v4.11/media/uapi/v4l/buffer.html), [SDL VSync](https://wiki.libsdl.org/SDL2/SDL_RenderSetVSync), [SDL audio devices](https://wiki.libsdl.org/SDL2/SDL_OpenAudioDevice).
+
+## Troubleshooting
+
+- **No device in the launcher**: the card may be disconnected, your user may not have permission for `/dev/video*`, or the node may be hidden by a container or sandbox. LLMon doesn't change permissions or need root. Metadata-only V4L2 nodes are skipped on purpose.
+- **Device busy**: close OBS, browser camera previews, or anything else using the card.
+- **No sound**: check the device names with `--probe` and pass one with `--audio-device`. If audio can't open, the viewer reports why and keeps showing video.
+- **Black screen, stalls or garbled MJPEG on an open-ms2130 stick**: check the **Status** tab first. These are often firmware or HDMI-source issues, not viewer issues.
+
+## Tests
 
 ```sh
 make check
 ```
 
-Tests need FFmpeg's CLI in addition to the build dependencies. They exercise real SDL uploads for all three raw formats with padded row strides, JPEG decoding and recovery from a corrupt frame, rendered pixel colors, demo presentation, CLI errors and device discovery JSON. Audio checks cover sample gain, muting, underrun silence, bounded overflow, card-name matching, live volume/mute commands, opening capture/playback callbacks, and video continuation when audio cannot open. Tests run with SDL's dummy video/audio drivers and do not require a card.
+The tests need the FFmpeg command-line tool as well as the build dependencies. They run with SDL's dummy video and audio drivers and don't need a card. They cover:
+
+- **Video**: real SDL uploads of all three raw formats with padded row strides, JPEG decoding and recovery from a corrupt frame, rendered pixel colors, and the demo.
+- **CLI and discovery**: command-line errors and the device discovery JSON.
+- **Audio**: sample gain, muting, silence on underrun, bounded overflow, card-name matching, and live volume and mute commands. They also open the capture and playback callbacks and check that video keeps running when audio can't open.
