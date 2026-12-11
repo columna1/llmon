@@ -377,10 +377,13 @@ static void vid_state(const char *dir) {
                 printf("  %-22s @%04X = %u (0x%02x)\n", syms[i] + 1, a, v, v);
             }
         }
-        /* SDRAM read-delay calibration (video_sdram_calibrate): chosen tap, window, per-tap map */
-        uint16_t at, aw, ap;
-        if (sym_lookup(dir, "_sdram_dbg_tap", &at) == 0 && sym_lookup(dir, "_sdram_dbg_win", &aw) == 0 &&
-            sym_lookup(dir, "_sdram_dbg_pass", &ap) == 0) {
+        /* SDRAM read-delay calibration (video_sdram_calibrate): chosen tap, window, per-tap map,
+         * at 180 MHz and (open-ms2130 with > 1080p modes) at the 210 MHz SDRAM clock */
+        for (int k = 0; k < 2; k++) {
+            uint16_t at, aw, ap;
+            if (sym_lookup(dir, k ? "_sdram_dbg_tap2" : "_sdram_dbg_tap", &at) != 0 ||
+                sym_lookup(dir, k ? "_sdram_dbg_win2" : "_sdram_dbg_win", &aw) != 0 ||
+                sym_lookup(dir, k ? "_sdram_dbg_pass2" : "_sdram_dbg_pass", &ap) != 0) continue;
             uint8_t tap = 0, win = 0, live = 0, p[4] = {0};
             ms_read_reg(at, &tap);
             ms_read_reg(aw, &win);
@@ -389,9 +392,38 @@ static void vid_state(const char *dir) {
             char map[33];
             for (int t = 0; t < 32; t++) map[t] = (p[t >> 3] >> (t & 7)) & 1 ? '+' : '.';
             map[32] = 0;
-            printf("  sdram tap              = %u%s (window %u, live F5C1[4:0] = %u)\n", tap,
-                   tap == 0xFF ? " (no tap passed: defaults)" : "", win, live & 0x1F);
+            printf("  sdram tap %s        = %u%s (window %u, live F5C1[4:0] = %u)\n", k ? "210M" : "180M", tap,
+                   tap == 0xFF ? " (no tap passed)" : "", win, live & 0x1F);
             printf("  sdram taps 0..31       = %s  (+ pass)\n", map);
+        }
+        /* > 1080p modes: SDRAM clock, one-buffer FRC, genlock (video_genlock_poll) */
+        uint16_t a;
+        if (sym_lookup(dir, "_gl_dbg_state", &a) == 0) {
+            static const char *g8[] = { "_vid_dbg_pll2_fast", "_vid_dbg_pll2_mode", "_vid_dbg_frc_big",
+                                        "_gl_dbg_on", "_gl_dbg_state", "_gl_dbg_target", "_gl_dbg_max",
+                                        "_gl_dbg_in_ev", "_gl_dbg_out_ev" };
+            printf("  ");
+            for (unsigned i = 0; i < sizeof g8 / sizeof g8[0]; i++) {
+                uint8_t v = 0;
+                if (sym_lookup(dir, g8[i], &a) == 0) ms_read_reg(a, &v);
+                printf("%s=%u%s", g8[i] + 1, v, (i % 4 == 3) ? "\n  " : "  ");
+            }
+            uint8_t lo = 0, hi = 0, c = 0, li = 0;
+            if (sym_lookup(dir, "_gl_dbg_err", &a) == 0) { ms_read_reg(a, &lo); ms_read_reg((uint16_t)(a + 1), &hi); }
+            if (sym_lookup(dir, "_gl_dbg_corr", &a) == 0) ms_read_reg(a, &c);
+            int16_t e = (int16_t)(lo | (hi << 8));
+            printf("\n  genlock error = %d (%.0f us, + = output late), last vtot correction = %d lines\n",
+                   e, e * 125.0 / 64.0, (int8_t)c);
+            if (sym_lookup(dir, "_gl_dbg_log_i", &a) == 0) ms_read_reg(a, &li);
+            if (sym_lookup(dir, "_gl_dbg_log", &a) == 0) {
+                printf("  genlock error log (us, oldest first):");
+                for (int i = 0; i < 32; i++) {
+                    uint8_t v = 0;
+                    ms_read_reg((uint16_t)(a + ((li + i) & 31)), &v);
+                    printf("%s%.0f", (i % 16) ? " " : "\n   ", (int8_t)v * 125.0 / 8.0);
+                }
+                printf("\n");
+            }
         }
     }
 }
