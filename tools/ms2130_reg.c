@@ -377,6 +377,22 @@ static void vid_state(const char *dir) {
                 printf("  %-22s @%04X = %u (0x%02x)\n", syms[i] + 1, a, v, v);
             }
         }
+        /* SDRAM read-delay calibration (video_sdram_calibrate): chosen tap, window, per-tap map */
+        uint16_t at, aw, ap;
+        if (sym_lookup(dir, "_sdram_dbg_tap", &at) == 0 && sym_lookup(dir, "_sdram_dbg_win", &aw) == 0 &&
+            sym_lookup(dir, "_sdram_dbg_pass", &ap) == 0) {
+            uint8_t tap = 0, win = 0, live = 0, p[4] = {0};
+            ms_read_reg(at, &tap);
+            ms_read_reg(aw, &win);
+            ms_read_reg(0xF5C1, &live);
+            for (int i = 0; i < 4; i++) ms_read_reg((uint16_t)(ap + i), &p[i]);
+            char map[33];
+            for (int t = 0; t < 32; t++) map[t] = (p[t >> 3] >> (t & 7)) & 1 ? '+' : '.';
+            map[32] = 0;
+            printf("  sdram tap              = %u%s (window %u, live F5C1[4:0] = %u)\n", tap,
+                   tap == 0xFF ? " (no tap passed: defaults)" : "", win, live & 0x1F);
+            printf("  sdram taps 0..31       = %s  (+ pass)\n", map);
+        }
     }
 }
 
