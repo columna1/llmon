@@ -401,7 +401,7 @@ static void vid_state(const char *dir) {
         if (sym_lookup(dir, "_gl_dbg_state", &a) == 0) {
             static const char *g8[] = { "_vid_dbg_pll2_fast", "_vid_dbg_pll2_mode", "_vid_dbg_frc_big",
                                         "_gl_dbg_on", "_gl_dbg_state", "_gl_dbg_target", "_gl_dbg_max",
-                                        "_gl_dbg_in_ev", "_gl_dbg_out_ev" };
+                                        "_gl_dbg_in_ev", "_gl_dbg_out_ev", "_gl_dbg_jumps", "_gl_dbg_outliers" };
             printf("  ");
             for (unsigned i = 0; i < sizeof g8 / sizeof g8[0]; i++) {
                 uint8_t v = 0;
@@ -414,6 +414,12 @@ static void vid_state(const char *dir) {
             int16_t e = (int16_t)(lo | (hi << 8));
             printf("\n  genlock error = %d (%.0f us, + = output late), last vtot correction = %d lines\n",
                    e, e * 125.0 / 64.0, (int8_t)c);
+            if (sym_lookup(dir, "_gl_dbg_slow", &a) == 0) {
+                uint8_t sl = 0, sh = 0;
+                ms_read_reg(a, &sl); ms_read_reg((uint16_t)(a + 1), &sh);
+                printf("  slow-input target offset = %.0f us (input write - output read time)\n",
+                       (sl | (sh << 8)) * 125.0 / 64.0);
+            }
             if (sym_lookup(dir, "_gl_dbg_log_i", &a) == 0) ms_read_reg(a, &li);
             if (sym_lookup(dir, "_gl_dbg_log", &a) == 0) {
                 printf("  genlock error log (us, oldest first):");
