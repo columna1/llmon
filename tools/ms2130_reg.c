@@ -401,11 +401,13 @@ static void vid_state(const char *dir) {
         if (sym_lookup(dir, "_gl_dbg_state", &a) == 0) {
             static const char *g8[] = { "_vid_dbg_pll2_fast", "_vid_dbg_pll2_mode", "_vid_dbg_frc_big",
                                         "_gl_dbg_on", "_gl_dbg_state", "_gl_dbg_target", "_gl_dbg_max",
-                                        "_gl_dbg_in_ev", "_gl_dbg_out_ev", "_gl_dbg_jumps", "_gl_dbg_outliers" };
+                                        "_gl_dbg_in_ev", "_gl_dbg_out_ev", "_gl_dbg_jumps", "_gl_dbg_outliers",
+                                        "_gl_dbg_late", "_gl_dbg_late_in", "_gl_dbg_late_out", "_gl_dbg_gap_max" };
             printf("  ");
             for (unsigned i = 0; i < sizeof g8 / sizeof g8[0]; i++) {
                 uint8_t v = 0;
-                if (sym_lookup(dir, g8[i], &a) == 0) ms_read_reg(a, &v);
+                if (sym_lookup(dir, g8[i], &a) != 0) continue;   /* older builds */
+                ms_read_reg(a, &v);
                 printf("%s=%u%s", g8[i] + 1, v, (i % 4 == 3) ? "\n  " : "  ");
             }
             uint8_t lo = 0, hi = 0, c = 0, li = 0;
