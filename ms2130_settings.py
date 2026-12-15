@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """open-ms2130 settings window for the LLMon launcher: live status, firmware settings and an
-EDID editor. HID traffic goes through `llmon --ms2130-hid` (libusb, the same access path the
-viewer uses), one short batch at a time, so the viewer and open-ms2130-ctl can use the
+EDID editor. HID traffic goes through `llmon --ms2130-hid` (libusb on Linux, the Windows HID
+driver on Windows: the same access path the viewer uses), one short batch at a time, so the viewer and open-ms2130-ctl can use the
 interface in between. Protocol: open-ms2130 docs/registers.md (ops 0xA1 / 0xA2 / 0xA3)."""
+import os
 import pathlib
 import queue
 import subprocess
@@ -12,6 +13,8 @@ from tkinter import filedialog, messagebox, ttk
 
 import ms2130_edid as E
 
+NO_WINDOW = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+MONO_FONT = "Consolas" if os.name == "nt" else "Monospace"
 OP_STATUS, OP_CONFIG, OP_EDID = 0xA1, 0xA2, 0xA3
 CFG_SAVED, CFG_RESET = 0x80, 0xFE
 SAVE_TIMEOUT_MS = 3000  # a save may erase a 4 KB flash sector
@@ -47,7 +50,7 @@ class Stick:
         reqs = [(bytes(r), 300) if isinstance(r, (bytes, bytearray, list)) else (bytes(r[0]), r[1]) for r in reqs]
         data = "".join(f"{t} {b.hex()}\n" for b, t in reqs)
         try:
-            p = subprocess.run([self.binary, "--ms2130-hid", self.device], input=data, capture_output=True,
+            p = subprocess.run([self.binary, "--ms2130-hid", self.device], input=data, capture_output=True, **NO_WINDOW,
                                text=True, timeout=10 + sum(t for _, t in reqs) / 1000)
         except subprocess.TimeoutExpired as exc:
             raise StickError("the stick stopped answering") from exc
@@ -453,7 +456,7 @@ class SettingsWindow(tk.Toplevel):
         self.check_label = tk.StringVar(value="")
         ttk.Label(right, textvariable=self.check_label, wraplength=400).pack(anchor="w", fill="x")
         self.preview = tk.Text(right, height=20, width=50, bg="#0b0e13", fg="#cfd8e6", insertbackground="#cfd8e6",
-                               font=("Monospace", 9), relief="flat", wrap="word")
+                               font=(MONO_FONT, 9), relief="flat", wrap="word")
         self.preview.pack(fill="both", expand=True, pady=4)
 
         self.preset.current(0)

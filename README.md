@@ -1,8 +1,8 @@
 # LLMon
 
-**A low-latency viewer for USB HDMI capture cards on Linux.**
+**A low-latency viewer for USB HDMI capture cards on Linux and Windows.**
 
-LLMon shows what your capture card sees with as little delay as possible. A small C++ viewer moves frames straight from V4L2 into SDL textures and always shows the newest frame, never a backlog. A Python/Tk launcher picks the card, mode and audio, but no video passes through it. LLMon also plays the card's audio, can forward your keyboard and mouse to the captured machine (KVM), and has a settings window for sticks that run the [open-ms2130](https://github.com/columna1/open-ms2130) firmware.
+LLMon shows what your capture card sees with as little delay as possible. A small C++ viewer moves frames straight from V4L2 (Linux) or Media Foundation (Windows) into SDL textures and always shows the newest frame, never a backlog. A Python/Tk launcher picks the card, mode and audio, but no video passes through it. LLMon also plays the card's audio, can forward your keyboard and mouse to the captured machine (KVM), and has a settings window for sticks that run the [open-ms2130](https://github.com/columna1/open-ms2130) firmware.
 
 ![LLMon showing a 1080p60 capture, with live stats in the title bar](docs/screenshots/viewer.jpg)
 
@@ -42,6 +42,20 @@ sudo apt install build-essential pkg-config libsdl2-dev libavcodec-dev libavutil
 ```
 
 `make` builds `build/llmon`, and `run.sh` runs `make` for you.
+
+### Windows
+
+LLMon builds with [MSYS2](https://www.msys2.org/) on Windows 10 or 11. Capture uses Media Foundation, and the open-ms2130 controls use Windows' own HID driver, so libusb and Zadig aren't needed. In an MSYS2 **UCRT64** shell:
+
+```sh
+pacman -S --needed make mingw-w64-ucrt-x86_64-{gcc,pkgconf,SDL2,ffmpeg,python,tk}
+make
+./run.sh
+```
+
+`make` also copies the DLLs the viewer needs into `build/`. After that you can start LLMon from Explorer with `run.cmd`, which uses MSYS2's Python or a python.org one with Tk. `run.cmd --probe` and the other command-line options work as they do on Linux.
+
+On Windows, devices are named by the path `--probe` lists (a long `\\?\usb#vid_…` link), and `--device` also takes the device name, for example `--device open-ms2130`. KVM serial adapters are COM ports: `--kvm serial://COM3@9600`. Windows has to allow desktop apps to use the camera (Settings › Privacy & security › Camera). The title bar shows capture age only when the driver timestamps frames, which needs Windows 10 version 1803 or newer.
 
 ## Command line
 
@@ -111,7 +125,7 @@ If the selected card runs the [open-ms2130](https://github.com/columna1/open-ms2
   - **Apply and save for boot** also keeps it across replugs.
   - **Built-in EDID** goes back to the firmware's own EDID.
 
-The window talks to the stick through `llmon --ms2130-hid /dev/videoN`, which passes 8-byte HID requests and responses over stdin/stdout. It uses the same libusb access as the viewer. It holds the HID interface only for each short batch of requests, so the viewer, `open-ms2130-ctl` and `ms2130_reg` keep working alongside it.
+The window talks to the stick through `llmon --ms2130-hid /dev/videoN`, which passes 8-byte HID requests and responses over stdin/stdout. It uses the same HID access as the viewer: libusb on Linux, the Windows HID driver on Windows. It holds the HID interface only for each short batch of requests, so the viewer, `open-ms2130-ctl` and `ms2130_reg` keep working alongside it.
 
 While it runs, the viewer switches an open-ms2130 stick to low-latency FRC and restores the previous mode when it exits. `--no-ms2130-tune` turns this off.
 
@@ -129,7 +143,7 @@ LLMon can forward your keyboard and mouse to the captured machine, through eithe
    ```
 2. **USB HID adapter (CH9329)**: works at BIOS/UEFI level and needs no software on the target.
    ```sh
-   ./run.sh --device /dev/video0 --kvm serial:///dev/ttyUSB0@9600
+   ./run.sh --device /dev/video0 --kvm serial:///dev/ttyUSB0@9600   # Windows: serial://COM3@9600
    ```
 
 Add `--kvm-abs` for absolute mouse positioning (feels like a desktop or VNC). Leave it off for a grabbed relative mouse (3D games). Click the viewer or press **Right Ctrl** (or **Ctrl+Alt+G**) to grab or release the keyboard and mouse. `--kvm-grab` starts with them grabbed. Releasing sends `release_all`, so keys never get stuck. You can also choose the KVM target in the launcher.
@@ -143,6 +157,7 @@ Add `--kvm-abs` for absolute mouse positioning (feels like a desktop or VNC). Le
 - Returns the capture buffer to the driver after the texture upload, before presenting.
 - Leaves application VSync off. Your compositor or graphics driver may still sync presentation.
 - Runs audio on SDL's callback threads, separate from video. It asks for 256-frame callbacks (about 5.3 ms) with a fixed bridge of about 21 ms. If the backend picks larger callbacks, the bridge grows to hold at least one, and the viewer logs the actual callback sizes. On overflow, old samples are dropped. Missing samples play as silence. While muted, audio is still consumed, so unmuting resumes live sound.
+- On Windows, uses Media Foundation's asynchronous source reader in low-latency mode with the camera's native formats and no converters. The reader callback keeps only the newest sample and counts replaced ones as skipped.
 - Has no recording, network transport or video playback queue.
 
 The card's own HDMI processing, the USB transfer, your compositor and your monitor still add latency. No fixed millisecond figure holds without measuring your physical setup. Uncompressed formats skip JPEG decoding but use more USB bandwidth. MJPEG can be faster on cards with limited bandwidth, so compare modes on your own device. Audio devices, the desktop audio server and the output hardware add their own buffering. LLMon doesn't delay video to keep audio and video in sync.
@@ -151,7 +166,7 @@ References: [V4L2 buffers and timestamps](https://www.kernel.org/doc/html/v4.11/
 
 ## Troubleshooting
 
-- **No device in the launcher**: the card may be disconnected, your user may not have permission for `/dev/video*`, or the node may be hidden by a container or sandbox. LLMon doesn't change permissions or need root. Metadata-only V4L2 nodes are skipped on purpose.
+- **No device in the launcher**: the card may be disconnected, your user may not have permission for `/dev/video*`, or the node may be hidden by a container or sandbox. LLMon doesn't change permissions or need root. Metadata-only V4L2 nodes are skipped on purpose. On Windows, check that camera access for desktop apps is allowed in the privacy settings.
 - **Device busy**: close OBS, browser camera previews, or anything else using the card.
 - **No sound**: check the device names with `--probe` and pass one with `--audio-device`. If audio can't open, the viewer reports why and keeps showing video.
 - **Black screen, stalls or garbled MJPEG on an open-ms2130 stick**: check the **Status** tab first. These are often firmware or HDMI-source issues, not viewer issues.

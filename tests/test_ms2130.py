@@ -13,7 +13,7 @@ import ms2130_edid as E  # noqa: E402
 import launcher  # noqa: E402
 import ms2130_settings as S  # noqa: E402
 
-BIN = ROOT / "build" / "llmon"
+BIN = ROOT / "build" / ("llmon.exe" if os.name == "nt" else "llmon")
 HAVE_EDID_DECODE = E.edid_decode(b"")[0] is not None
 
 

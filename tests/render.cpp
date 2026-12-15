@@ -18,11 +18,11 @@ int main(int argc, char **argv) {
             size_t center=(360*1280+640)*4;
             require(pixels[center]>180 && pixels[center+1]<90 && pixels[center+2]<90,"Expected red center pixel");
         };
-        for(auto format : {V4L2_PIX_FMT_YUYV,V4L2_PIX_FMT_UYVY,V4L2_PIX_FMT_NV12}) {
-            v4l2_pix_format p{}; p.width=w; p.height=h; p.pixelformat=format;
-            p.bytesperline=format==V4L2_PIX_FMT_NV12 ? w+16 : w*2+16;
+        for(auto format : {PIX_FMT_YUYV,PIX_FMT_UYVY,PIX_FMT_NV12}) {
+            PixFormat p{}; p.width=w; p.height=h; p.pixelformat=format;
+            p.bytesperline=format==PIX_FMT_NV12 ? w+16 : w*2+16;
             std::vector<uint8_t> bytes(p.bytesperline*h*2,0);
-            if(format==V4L2_PIX_FMT_NV12) {
+            if(format==PIX_FMT_NV12) {
                 for(int y=0;y<h;++y) memset(bytes.data()+y*p.bytesperline,81,w);
                 for(int y=0;y<h/2;++y) for(int x=0;x<w;x+=2) {
                     size_t i=p.bytesperline*h+y*p.bytesperline+x; bytes[i]=90; bytes[i+1]=240;
@@ -31,7 +31,7 @@ int main(int argc, char **argv) {
                 for(int y=0;y<h;++y) for(int x=0;x<w;x+=2) {
                     size_t i=y*p.bytesperline+x*2;
                     uint8_t yuyv[]={81,90,81,240},uyvy[]={90,81,240,81};
-                    memcpy(bytes.data()+i,format==V4L2_PIX_FMT_YUYV ? yuyv : uyvy,4);
+                    memcpy(bytes.data()+i,format==PIX_FMT_YUYV ? yuyv : uyvy,4);
                 }
             }
             require(!v.upload(bytes.data(),1,p),"Truncated raw frame must be rejected");
@@ -40,24 +40,24 @@ int main(int argc, char **argv) {
         std::ifstream file(argv[1],std::ios::binary);
         std::vector<uint8_t> jpeg((std::istreambuf_iterator<char>(file)),{});
         require(!jpeg.empty(),"Empty JPEG fixture");
-        v4l2_pix_format p{}; p.width=w; p.height=h; p.pixelformat=V4L2_PIX_FMT_MJPEG;
+        PixFormat p{}; p.width=w; p.height=h; p.pixelformat=PIX_FMT_MJPEG;
         require(v.upload(jpeg.data(),jpeg.size(),p),"MJPEG decode failed"); verify();
         // A corrupt packet must not prevent the following valid frame from decoding.
         std::vector<uint8_t> corrupt(128,0);
         require(!v.upload(corrupt.data(),corrupt.size(),p),"Corrupt JPEG should be rejected");
         require(v.upload(jpeg.data(),jpeg.size(),p),"MJPEG did not recover after corrupt frame"); verify();
         require(json("a\n\"\\")=="\"a\\u000a\\\"\\\\\"","JSON escaping");
-        std::vector<Mode> modes={{V4L2_PIX_FMT_MJPEG,1920,1080,1,30},{V4L2_PIX_FMT_YUYV,1280,720,1,60}};
+        std::vector<Mode> modes={{PIX_FMT_MJPEG,1920,1080,1,30},{PIX_FMT_YUYV,1280,720,1,60}};
         require(best_mode(modes)==1,"60 fps should beat 30 fps");
-        modes={{V4L2_PIX_FMT_YUYV,1280,720,1,60},{V4L2_PIX_FMT_YUYV,1920,1080,1,60},{V4L2_PIX_FMT_MJPEG,1920,1080,1,60}};
+        modes={{PIX_FMT_YUYV,1280,720,1,60},{PIX_FMT_YUYV,1920,1080,1,60},{PIX_FMT_MJPEG,1920,1080,1,60}};
         require(best_mode(modes)==1,"1080p 60 fps uncompressed should beat 720p 60 fps and 1080p MJPEG");
-        modes={{V4L2_PIX_FMT_YUYV,3840,2160,1,60},{V4L2_PIX_FMT_MJPEG,1280,720,1,60}};
+        modes={{PIX_FMT_YUYV,3840,2160,1,60},{PIX_FMT_MJPEG,1280,720,1,60}};
         require(best_mode(modes)==1,"Prefer <=1080p over 4K by default");
         require(best_mode({modes[0]})==0,"A 4K-only device should still be usable");
         require(best_mode({})==-1,"Empty mode list");
-        std::vector<Mode> reconnect_modes={{V4L2_PIX_FMT_YUYV,1280,720,1,60},{V4L2_PIX_FMT_YUYV,1920,1080,1,30},{V4L2_PIX_FMT_YUYV,1920,1080,1,60}};
-        require(find_matching_mode(reconnect_modes,{V4L2_PIX_FMT_YUYV,1920,1080,1,60})==2,"Reconnect should match exact mode");
-        require(find_matching_mode(reconnect_modes,{V4L2_PIX_FMT_MJPEG,1920,1080,1,60})==2,"Reconnect should fall back to same resolution/fps");
+        std::vector<Mode> reconnect_modes={{PIX_FMT_YUYV,1280,720,1,60},{PIX_FMT_YUYV,1920,1080,1,30},{PIX_FMT_YUYV,1920,1080,1,60}};
+        require(find_matching_mode(reconnect_modes,{PIX_FMT_YUYV,1920,1080,1,60})==2,"Reconnect should match exact mode");
+        require(find_matching_mode(reconnect_modes,{PIX_FMT_MJPEG,1920,1080,1,60})==2,"Reconnect should fall back to same resolution/fps");
         AudioRing audio;
         const int16_t input[]={2000,-2000,32000,-32000};
         int16_t out[6];

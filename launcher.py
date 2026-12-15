@@ -11,7 +11,20 @@ import tkinter as tk
 from tkinter import ttk
 
 ROOT = pathlib.Path(__file__).resolve().parent
-BINARY = ROOT / "build" / "llmon"
+WINDOWS = os.name == "nt"
+BINARY = ROOT / "build" / ("llmon.exe" if WINDOWS else "llmon")
+# Keep console windows from flashing up for the viewer and its helpers under pythonw on Windows.
+NO_WINDOW = {"creationflags": subprocess.CREATE_NO_WINDOW} if WINDOWS else {}
+UI_FONT = "Segoe UI" if WINDOWS else "Sans"
+
+
+def device_label(device, devices):
+    """Combobox text: name and /dev node on Linux; on Windows the path is a long symbolic link,
+    so the name alone, numbered when several devices share it."""
+    if not device["path"].startswith("\\\\?\\"):
+        return f'{device["name"]}  ·  {device["path"]}'
+    same = [d for d in devices if d["name"] == device["name"]]
+    return device["name"] if len(same) < 2 else f'{device["name"]}  ·  #{same.index(device) + 1}'
 
 
 def link_warning(device):
@@ -25,11 +38,55 @@ def link_warning(device):
             "with a USB 3 cable and hub for full-rate uncompressed video.")
 
 
+class ControlPipe:
+    """Writes the viewer's control commands from a background thread, so a stalled viewer can
+    never block Tk (Windows pipes can't be made nonblocking). Only the newest command batch is
+    kept; each one carries the full volume and mute state."""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.cond = threading.Condition()
+        self.pending = None
+        self.closed = False
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def send(self, text):
+        with self.cond:
+            # Never let a later volume update replace a pending quit.
+            if self.pending is None or "quit" not in self.pending:
+                self.pending = text
+            self.cond.notify()
+
+    def close(self):
+        with self.cond:
+            self.closed = True
+            self.cond.notify()
+
+    def run(self):
+        while True:
+            with self.cond:
+                while self.pending is None and not self.closed:
+                    self.cond.wait()
+                if self.pending is None:
+                    break
+                text, self.pending = self.pending, None
+            try:
+                self.stream.write(text)
+                self.stream.flush()
+            except (OSError, ValueError):
+                break
+        try:
+            self.stream.close()
+        except (OSError, ValueError):
+            pass
+
+
 class Launcher:
     def __init__(self, root):
         self.root = root
         self.devices = []
         self.process = None
+        self.control = None
         self.messages = queue.Queue()
         self.scan_id = 0
         self.closing = False
@@ -42,16 +99,16 @@ class Launcher:
         style = ttk.Style()
         style.theme_use("clam")
         style.configure("TFrame", background="#11151c")
-        style.configure("TLabel", background="#11151c", foreground="#e9eef7", font=("Sans", 11))
-        style.configure("Title.TLabel", font=("Sans", 26, "bold"))
-        style.configure("Muted.TLabel", foreground="#a1adbe", font=("Sans", 10))
-        style.configure("Warn.TLabel", foreground="#ffc46b", font=("Sans", 10))
+        style.configure("TLabel", background="#11151c", foreground="#e9eef7", font=(UI_FONT, 11))
+        style.configure("Title.TLabel", font=(UI_FONT, 26, "bold"))
+        style.configure("Muted.TLabel", foreground="#a1adbe", font=(UI_FONT, 10))
+        style.configure("Warn.TLabel", foreground="#ffc46b", font=(UI_FONT, 10))
         style.configure("TNotebook", background="#11151c", borderwidth=0)
         style.configure("TNotebook.Tab", padding=(14, 6))
         style.configure("TCheckbutton", background="#11151c", foreground="#e9eef7")
         style.map("TCheckbutton", background=[("active", "#11151c")])
-        style.configure("TButton", padding=(14, 10), font=("Sans", 11))
-        style.configure("Go.TButton", background="#91efbd", foreground="#10251b", font=("Sans", 12, "bold"))
+        style.configure("TButton", padding=(14, 10), font=(UI_FONT, 11))
+        style.configure("Go.TButton", background="#91efbd", foreground="#10251b", font=(UI_FONT, 12, "bold"))
         style.map("Go.TButton", background=[("active", "#b7ffd6")])
         panel = ttk.Frame(root, padding=28)
         panel.pack(fill="both", expand=True)
@@ -65,21 +122,21 @@ class Launcher:
         self.fw_settings = ttk.Button(row, text="open-ms2130 settings…", command=self.open_settings, state="disabled")
         self.fw_settings.pack(side="right", padx=8)
         self.settings_window = None
-        self.device = ttk.Combobox(panel, state="readonly", font=("Sans", 11))
+        self.device = ttk.Combobox(panel, state="readonly", font=(UI_FONT, 11))
         self.device.pack(fill="x", pady=(8, 16))
         self.link_warning = tk.StringVar(value="")
         # Packed below the device list only while there is a warning
         self.link_warning_label = ttk.Label(panel, textvariable=self.link_warning, style="Warn.TLabel", wraplength=640)
         self.device.bind("<<ComboboxSelected>>", self.select_device)
         ttk.Label(panel, text="VIDEO MODE", style="Muted.TLabel").pack(anchor="w")
-        self.mode = ttk.Combobox(panel, state="readonly", font=("Sans", 11))
+        self.mode = ttk.Combobox(panel, state="readonly", font=(UI_FONT, 11))
         self.mode.pack(fill="x", pady=(8, 15))
         ttk.Label(panel, text="CAPTURE AUDIO", style="Muted.TLabel").pack(anchor="w")
-        self.audio = ttk.Combobox(panel, state="readonly", font=("Sans", 11), values=["Automatic · match capture card", "Off"])
+        self.audio = ttk.Combobox(panel, state="readonly", font=(UI_FONT, 11), values=["Automatic · match capture card", "Off"])
         self.audio.current(0)
         self.audio.pack(fill="x", pady=(8, 12))
         ttk.Label(panel, text="AUDIO OUTPUT", style="Muted.TLabel").pack(anchor="w")
-        self.audio_output = ttk.Combobox(panel, state="readonly", font=("Sans", 11), values=["System default"])
+        self.audio_output = ttk.Combobox(panel, state="readonly", font=(UI_FONT, 11), values=["System default"])
         self.audio_output.current(0)
         self.audio_output.pack(fill="x", pady=(8, 12))
         volume_row = ttk.Frame(panel)
@@ -93,7 +150,7 @@ class Launcher:
         self.fullscreen = tk.BooleanVar(value=False)
         ttk.Checkbutton(panel, text="Open fullscreen", variable=self.fullscreen).pack(anchor="w")
         ttk.Label(panel, text="KVM INPUT PASSTHROUGH (UDP host or serial HID)", style="Muted.TLabel").pack(anchor="w", pady=(14, 0))
-        self.kvm = ttk.Combobox(panel, state="normal", font=("Sans", 11), values=["Off"])
+        self.kvm = ttk.Combobox(panel, state="normal", font=(UI_FONT, 11), values=["Off"])
         self.kvm.set("Off")
         self.kvm.pack(fill="x", pady=(6, 8))
         self.kvm_abs = tk.BooleanVar(value=False)
@@ -121,7 +178,8 @@ class Launcher:
 
         def worker():
             try:
-                result = subprocess.run([str(BINARY), "--probe"], capture_output=True, text=True, timeout=10)
+                result = subprocess.run([str(BINARY), "--probe"], capture_output=True, text=True, encoding="utf-8",
+                                        errors="replace", timeout=20, **NO_WINDOW)
                 if result.returncode:
                     raise RuntimeError(result.stderr.strip())
                 self.messages.put(("scan", (scan_id, json.loads(result.stdout))))
@@ -139,17 +197,10 @@ class Launcher:
             self.audio_pending = True
 
     def send_audio(self):
-        if not self.audio_pending or self.process is None:
+        if not self.audio_pending or self.control is None:
             return
-        data = f"volume {round(self.volume.get())}\nmute {int(self.muted.get())}\n".encode()
-        try:
-            # One atomic, nonblocking pipe write keeps a stalled viewer from freezing Tk.
-            os.write(self.process.stdin.fileno(), data)
-            self.audio_pending = False
-        except BlockingIOError:
-            pass
-        except (BrokenPipeError, OSError, ValueError):
-            self.audio_pending = False
+        self.control.send(f"volume {round(self.volume.get())}\nmute {int(self.muted.get())}\n")
+        self.audio_pending = False
 
     def select_device(self, _event=None):
         i = self.device.current()
@@ -224,8 +275,9 @@ class Launcher:
             if self.kvm_abs.get():
                 args.append("--kvm-abs")
         try:
-            self.process = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-            os.set_blocking(self.process.stdin.fileno(), False)
+            self.process = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                            text=True, encoding="utf-8", errors="replace", **NO_WINDOW)
+            self.control = ControlPipe(self.process.stdin)
         except OSError as exc:
             self.status.set(str(exc))
             return
@@ -258,7 +310,6 @@ class Launcher:
                 tail = tail[-8:]
             process.stderr.close()
             code = process.wait()
-            process.stdin.close()
             self.messages.put(("exit", (code, tail)))
 
         threading.Thread(target=wait, daemon=True).start()
@@ -296,7 +347,7 @@ class Launcher:
                         self.kvm.set("Off")
                     value = value["devices"]
                     self.devices = value
-                    self.device["values"] = [f'{d["name"]}  ·  {d["path"]}' for d in value]
+                    self.device["values"] = [device_label(d, value) for d in value]
                     if value:
                         preferred = next((i for i, d in enumerate(value) if any(s in d["name"].lower() for s in ("ms2130", "hdmi", "capture", "uhd"))), 0)
                         self.device.current(preferred)
@@ -307,10 +358,16 @@ class Launcher:
                         self.fw_settings.configure(state="disabled")
                         self.mode.set("")
                         self.mode["values"] = []
-                        self.status.set("No accessible capture device. Check USB, close other capture apps, and ensure your user can access /dev/video*. You can still try the demo.")
+                        self.status.set("No accessible capture device. Check USB, close other capture apps"
+                                        + (", and allow camera access for desktop apps in Windows privacy settings." if WINDOWS
+                                           else ", and ensure your user can access /dev/video*.")
+                                        + " You can still try the demo.")
                 elif kind == "exit":
                     code, tail = value
                     self.process = None
+                    if self.control is not None:
+                        self.control.close()
+                        self.control = None
                     self.demo.configure(state="normal")
                     self.refresh.configure(state="normal")
                     self.audio.configure(state="readonly")
@@ -345,7 +402,12 @@ class Launcher:
         self.closing = True
         if self.process is not None:
             process = self.process
-            process.terminate()
+            # Ask the viewer to quit so it can restore the stick's FRC mode; Windows has no SIGTERM
+            # (terminate() there is a hard kill).
+            if self.control is not None:
+                self.control.send("quit\n")
+            if not WINDOWS:
+                process.terminate()
             def force_close():
                 if process.poll() is None:
                     process.kill()

@@ -8,6 +8,7 @@ limits; CTA extension with a Video Data Block, 2-channel LPCM audio, a VCDB with
 HDMI VSDB; optionally BT.2020 Colorimetry + HDR Static Metadata). parse() maps any EDID back onto that model and reports whether it round-trips, so
 the editor can say when a loaded EDID holds things it doesn't model.
 """
+import os
 import shutil
 import subprocess
 import tempfile
@@ -379,10 +380,14 @@ def edid_decode(e):
     exe = shutil.which("edid-decode")
     if not exe:
         return None, "edid-decode not installed: only the editor's own summary is shown."
-    with tempfile.NamedTemporaryFile(suffix=".bin") as f:
+    # Closed before edid-decode runs: Windows won't let another process open it while we hold it
+    with tempfile.NamedTemporaryFile(suffix=".bin", delete=False) as f:
         f.write(bytes(e))
-        f.flush()
-        p = subprocess.run([exe, "--check", f.name], capture_output=True, text=True, timeout=10)
+    try:
+        p = subprocess.run([exe, "--check", f.name], capture_output=True, text=True, timeout=10,
+                           **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}))
+    finally:
+        os.unlink(f.name)
     text = (p.stdout + p.stderr).strip()
     # It exits non-zero for warnings too; only failures matter here
     return "EDID conformity: PASS" in text or p.returncode == 0, text

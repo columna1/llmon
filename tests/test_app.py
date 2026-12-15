@@ -12,7 +12,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import kvm_agent
-BIN = ROOT / "build" / "llmon"
+BIN = ROOT / "build" / ("llmon.exe" if os.name == "nt" else "llmon")
 ENV = dict(os.environ, SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy")
 
 

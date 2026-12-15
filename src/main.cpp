@@ -1,16 +1,14 @@
+#define SDL_MAIN_HANDLED // plain main() on Windows too, so the console build keeps stdout/stderr
+#include "platform.hpp"
 #include <SDL.h>
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavutil/imgutils.h>
 #include <libswscale/swscale.h>
 }
-#include <linux/videodev2.h>
-#include <sys/ioctl.h>
-#include <sys/mman.h>
-#include <fcntl.h>
-#include <poll.h>
-#include <unistd.h>
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cctype>
 #include <cmath>
@@ -20,22 +18,21 @@ extern "C" {
 #include <iomanip>
 #include <limits>
 #include <iostream>
+#include <memory>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 static volatile sig_atomic_t stopped = 0;
 static void stop(int) { stopped = 1; }
-static int ctl(int fd, unsigned long op, void *arg) {
-    int r; do { r = ioctl(fd, op, arg); } while (r < 0 && errno == EINTR && !stopped);
-    return r;
-}
 static void require(bool ok, const std::string &what) {
     if (!ok) throw std::runtime_error(what);
 }
 static std::string syserr(const std::string &s) { return s + ": " + strerror(errno); }
-static void require_sys(bool ok, const std::string &what) {
+[[maybe_unused]] static void require_sys(bool ok, const std::string &what) {
     if (!ok) throw std::runtime_error(syserr(what));
 }
 static double now_ms() {
@@ -44,8 +41,15 @@ static double now_ms() {
 static std::string fourcc(uint32_t f) {
     std::string s; for (int i=0; i<4; ++i) s += char((f >> (8*i)) & 255); return s;
 }
+constexpr uint32_t fcc(char a,char b,char c,char d) {
+    return uint32_t(uint8_t(a)) | uint32_t(uint8_t(b))<<8 | uint32_t(uint8_t(c))<<16 | uint32_t(uint8_t(d))<<24;
+}
+// Pixel formats by V4L2 FourCC (the Windows backend maps Media Foundation subtypes onto these).
+constexpr uint32_t PIX_FMT_YUYV=fcc('Y','U','Y','V'), PIX_FMT_UYVY=fcc('U','Y','V','Y'),
+                   PIX_FMT_NV12=fcc('N','V','1','2'), PIX_FMT_MJPEG=fcc('M','J','P','G');
+struct PixFormat { uint32_t width=0, height=0, bytesperline=0, pixelformat=0; };
 static bool supported(uint32_t f) {
-    return f == V4L2_PIX_FMT_YUYV || f == V4L2_PIX_FMT_UYVY || f == V4L2_PIX_FMT_MJPEG || f == V4L2_PIX_FMT_NV12;
+    return f == PIX_FMT_YUYV || f == PIX_FMT_UYVY || f == PIX_FMT_MJPEG || f == PIX_FMT_NV12;
 }
 static std::string json(const std::string &s) {
     std::ostringstream o; o << '"';
@@ -60,51 +64,13 @@ static std::string json(const std::string &s) {
 #include "kvm.hpp"
 #include "ms2130.hpp"
 struct Mode {
-    uint32_t format, width, height, numerator, denominator;
+    uint32_t format, width, height, numerator, denominator; // frame interval numerator/denominator
     double fps() const { return double(denominator) / numerator; }
 };
-static std::vector<Mode> modes(int fd) {
-    std::vector<Mode> out;
-    for (v4l2_fmtdesc f{}; ; ++f.index) {
-        f.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-        if (ctl(fd, VIDIOC_ENUM_FMT, &f) < 0) break;
-        if (!supported(f.pixelformat)) continue;
-        for (v4l2_frmsizeenum sz{}; ; ++sz.index) {
-            sz.pixel_format = f.pixelformat;
-            if (ctl(fd, VIDIOC_ENUM_FRAMESIZES, &sz) < 0) break;
-            std::vector<std::pair<uint32_t,uint32_t>> sizes;
-            if (sz.type == V4L2_FRMSIZE_TYPE_DISCRETE) sizes.emplace_back(sz.discrete.width, sz.discrete.height);
-            else {
-                auto align = [](uint32_t v, uint32_t lo, uint32_t hi, uint32_t step) {
-                    v = std::clamp(v, lo, hi); return lo + ((v-lo) / std::max(1u,step)) * std::max(1u,step);
-                };
-                for (auto [w,h] : {std::pair{1280u,720u}, {1920u,1080u}, {640u,480u}})
-                    sizes.emplace_back(align(w,sz.stepwise.min_width,sz.stepwise.max_width,sz.stepwise.step_width),
-                                       align(h,sz.stepwise.min_height,sz.stepwise.max_height,sz.stepwise.step_height));
-            }
-            for (auto [w,h] : sizes) {
-                bool found = false;
-                for (v4l2_frmivalenum iv{}; ; ++iv.index) {
-                    iv.pixel_format=f.pixelformat; iv.width=w; iv.height=h;
-                    if (ctl(fd, VIDIOC_ENUM_FRAMEINTERVALS, &iv) < 0) break;
-                    auto t = iv.type == V4L2_FRMIVAL_TYPE_DISCRETE ? iv.discrete : iv.stepwise.min;
-                    if (t.numerator && t.denominator) {
-                        out.push_back({f.pixelformat,w,h,t.numerator,t.denominator}); found=true;
-                    }
-                    if (iv.type != V4L2_FRMIVAL_TYPE_DISCRETE) break;
-                }
-                // Some drivers do not implement interval enumeration; S_PARM will negotiate.
-                if (!found) out.push_back({f.pixelformat,w,h,1,60});
-            }
-            if (sz.type != V4L2_FRMSIZE_TYPE_DISCRETE) break;
-        }
-    }
-    return out;
-}
 static int best_mode(const std::vector<Mode> &ms, const std::string &card_name = "") {
     if (card_name.find("open-ms2130") != std::string::npos) {
         for (size_t i = 0; i < ms.size(); ++i) {
-            if (ms[i].width == 1920 && ms[i].height == 1080 && std::abs(ms[i].fps() - 60.0) < 1.0 && ms[i].format != V4L2_PIX_FMT_MJPEG)
+            if (ms[i].width == 1920 && ms[i].height == 1080 && std::abs(ms[i].fps() - 60.0) < 1.0 && ms[i].format != PIX_FMT_MJPEG)
                 return int(i);
         }
     }
@@ -114,7 +80,7 @@ static int best_mode(const std::vector<Mode> &ms, const std::string &card_name =
         // Favor cadence, then 1080p, then uncompressed transfer. Avoid >1080p (e.g. 4K) by default.
         double area=double(m.width)*m.height;
         double s=std::min(120.,m.fps())*1e8 - std::abs(area-2073600.)
-            + (m.format!=V4L2_PIX_FMT_MJPEG ? 200000 : 0) - (area>2073600 ? 1e12 : 0);
+            + (m.format!=PIX_FMT_MJPEG ? 200000 : 0) - (area>2073600 ? 1e12 : 0);
         if (s>score) { score=s; best=int(i); }
     }
     return best;
@@ -139,36 +105,12 @@ static int find_matching_mode(const std::vector<Mode> &ms, const Mode &target) {
     return best>=0 ? best : best_mode(ms);
 }
 struct Device { std::string path, name; std::vector<Mode> ms; };
-static std::vector<Device> devices() {
-    std::vector<Device> out;
-    std::error_code ec;
-    for (auto &e : std::filesystem::directory_iterator("/dev",ec)) {
-        if (e.path().filename().string().rfind("video",0)!=0) continue;
-        int fd=open(e.path().c_str(),O_RDWR|O_NONBLOCK|O_CLOEXEC);
-        if (fd<0) continue;
-        v4l2_capability c{};
-        if (ctl(fd,VIDIOC_QUERYCAP,&c)==0) {
-            uint32_t caps=(c.capabilities & V4L2_CAP_DEVICE_CAPS) ? c.device_caps : c.capabilities;
-            if ((caps & V4L2_CAP_VIDEO_CAPTURE) && (caps & V4L2_CAP_STREAMING))
-                out.push_back({e.path().string(),reinterpret_cast<char*>(c.card),modes(fd)});
-        }
-        close(fd);
-    }
-    std::sort(out.begin(),out.end(),[](const Device&a,const Device&b){return a.path<b.path;});
-    return out;
-}
-static std::vector<std::string> serial_devices() {
-    std::vector<std::string> out;
-    std::error_code ec;
-    for (auto &e : std::filesystem::directory_iterator("/dev", ec)) {
-        std::string name = e.path().filename().string();
-        if (name.rfind("ttyUSB", 0) == 0 || name.rfind("ttyACM", 0) == 0) {
-            out.push_back(e.path().string());
-        }
-    }
-    std::sort(out.begin(), out.end());
-    return out;
-}
+// Each backend provides devices(), serial_devices(), Frame and Capture.
+#ifdef _WIN32
+#include "capture_mf.hpp"
+#else
+#include "capture_v4l2.hpp"
+#endif
 static void probe() {
     std::cout << "{\"devices\":["; bool first=true;
     for (auto &d : devices()) {
@@ -197,84 +139,27 @@ static void probe() {
     std::cout << "]}\n";
     SDL_QuitSubSystem(SDL_INIT_AUDIO);
 }
-struct Capture {
-    int fd=-1; bool streaming=false;
-    struct Buffer { void *data; size_t size; };
-    std::vector<Buffer> buffers;
-    v4l2_format fmt{};
-    std::string card;
-    Mode mode{};
-    double fps=0;
-    ~Capture() { stop(); }
-    void stop() {
-        if(streaming && fd>=0) { auto t=V4L2_BUF_TYPE_VIDEO_CAPTURE; ctl(fd,VIDIOC_STREAMOFF,&t); }
-        streaming=false;
-        for(auto b:buffers) munmap(b.data,b.size);
-        buffers.clear();
-        if(fd>=0) close(fd);
-        fd=-1;
-    }
-    void start(const std::string &path,int index) {
-        stop();
-        try {
-            fd=open(path.c_str(),O_RDWR|O_NONBLOCK|O_CLOEXEC);
-            require_sys(fd>=0,"Cannot open "+path);
-            v4l2_capability cap{};
-            if(ctl(fd,VIDIOC_QUERYCAP,&cap)==0) card=reinterpret_cast<char*>(cap.card);
-            auto ms=modes(fd);
-            if(index<0) index=best_mode(ms, card);
-            require(index>=0 && size_t(index)<ms.size(),"No supported capture mode. Use --probe to inspect devices.");
-            auto m=ms[index];
-            mode=m;
-            fmt={};
-            fmt.type=V4L2_BUF_TYPE_VIDEO_CAPTURE;
-            fmt.fmt.pix.width=m.width; fmt.fmt.pix.height=m.height; fmt.fmt.pix.pixelformat=m.format;
-            fmt.fmt.pix.field=V4L2_FIELD_ANY;
-            require_sys(ctl(fd,VIDIOC_S_FMT,&fmt)==0,"Set capture format");
-            require(supported(fmt.fmt.pix.pixelformat),"Device negotiated an unsupported format.");
-            require(fmt.fmt.pix.width && fmt.fmt.pix.height && fmt.fmt.pix.width<=16384 && fmt.fmt.pix.height<=16384,"Invalid capture dimensions");
-            v4l2_streamparm p{}; p.type=V4L2_BUF_TYPE_VIDEO_CAPTURE;
-            p.parm.capture.timeperframe={m.numerator,m.denominator};
-            if (ctl(fd,VIDIOC_S_PARM,&p)==0 && p.parm.capture.timeperframe.numerator)
-                fps=double(p.parm.capture.timeperframe.denominator)/p.parm.capture.timeperframe.numerator;
-            else fps=m.fps();
-            v4l2_requestbuffers req{}; req.count=2; req.type=V4L2_BUF_TYPE_VIDEO_CAPTURE; req.memory=V4L2_MEMORY_MMAP;
-            require_sys(ctl(fd,VIDIOC_REQBUFS,&req)==0,"Allocate capture buffers");
-            require(req.count>=2,"Driver allocated fewer than 2 capture buffers");
-            for(uint32_t i=0;i<req.count;++i) {
-                v4l2_buffer b{}; b.type=req.type; b.memory=req.memory; b.index=i;
-                require_sys(ctl(fd,VIDIOC_QUERYBUF,&b)==0,"Query buffer");
-                void *data=mmap(nullptr,b.length,PROT_READ|PROT_WRITE,MAP_SHARED,fd,b.m.offset);
-                require_sys(data!=MAP_FAILED,"Map buffer");
-                buffers.push_back({data,b.length});
-                queue(i);
+// --control-stdin: the launcher's volume/mute/quit commands, one per line. A reader thread
+// replaces poll() on stdin, which Windows pipes don't support.
+struct ControlInput {
+    struct Shared { std::mutex m; std::vector<std::string> lines; bool eof=false; };
+    std::shared_ptr<Shared> s=std::make_shared<Shared>();
+    void start() {
+        std::thread([sh=s] {
+            std::string line;
+            while(std::getline(std::cin,line)) {
+                if(!line.empty() && line.back()=='\r') line.pop_back();
+                if(line.size()>1024) continue;
+                std::lock_guard<std::mutex> lock(sh->m); sh->lines.push_back(line);
             }
-            auto t=V4L2_BUF_TYPE_VIDEO_CAPTURE;
-            require_sys(ctl(fd,VIDIOC_STREAMON,&t)==0,"Start capture (is the device already in use?)");
-            streaming=true;
-        } catch(...) {
-            stop();
-            throw;
-        }
+            std::lock_guard<std::mutex> lock(sh->m); sh->eof=true;
+        }).detach();
     }
-    void queue(uint32_t idx) {
-        v4l2_buffer b{}; b.type=V4L2_BUF_TYPE_VIDEO_CAPTURE; b.memory=V4L2_MEMORY_MMAP; b.index=idx;
-        require_sys(ctl(fd,VIDIOC_QBUF,&b)==0,"Return capture buffer");
-    }
-    bool latest(v4l2_buffer &latest,unsigned &dropped) {
-        bool found=false;
-        // Bounded drain: never let a fast device starve rendering or input.
-        for(size_t i=0;i<buffers.size();++i) {
-            v4l2_buffer b{}; b.type=V4L2_BUF_TYPE_VIDEO_CAPTURE; b.memory=V4L2_MEMORY_MMAP;
-            if(ctl(fd,VIDIOC_DQBUF,&b)<0) {
-                if(errno==EAGAIN) break;
-                throw std::runtime_error(syserr("Read capture (device disconnected?)"));
-            }
-            require(b.index<buffers.size() && b.bytesused<=buffers[b.index].size,"Invalid capture buffer");
-            if(found) { queue(latest.index); ++dropped; }
-            latest=b; found=true;
-        }
-        return found;
+    // Moves pending lines into out; false once stdin has closed and everything was taken.
+    bool take(std::vector<std::string> &out) {
+        std::lock_guard<std::mutex> lock(s->m);
+        out.swap(s->lines); s->lines.clear();
+        return !s->eof || !out.empty();
     }
 };
 struct Viewer {
@@ -339,9 +224,9 @@ struct Viewer {
         SDL_DestroyTexture(texture); texture=SDL_CreateTexture(renderer,f,SDL_TEXTUREACCESS_STREAMING,w,h);
         require(texture,std::string("Create texture: ")+SDL_GetError()); tw=w; th=h; tf=f;
     }
-    bool upload(const uint8_t *data,size_t size,const v4l2_pix_format &p) {
-        if(p.pixelformat!=V4L2_PIX_FMT_MJPEG) {
-            uint32_t f=p.pixelformat==V4L2_PIX_FMT_YUYV ? SDL_PIXELFORMAT_YUY2 : p.pixelformat==V4L2_PIX_FMT_UYVY ? SDL_PIXELFORMAT_UYVY : SDL_PIXELFORMAT_NV12;
+    bool upload(const uint8_t *data,size_t size,const PixFormat &p) {
+        if(p.pixelformat!=PIX_FMT_MJPEG) {
+            uint32_t f=p.pixelformat==PIX_FMT_YUYV ? SDL_PIXELFORMAT_YUY2 : p.pixelformat==PIX_FMT_UYVY ? SDL_PIXELFORMAT_UYVY : SDL_PIXELFORMAT_NV12;
             int pitch=p.bytesperline ? int(p.bytesperline) : int(p.width)*(f==SDL_PIXELFORMAT_NV12 ? 1 : 2);
             size_t need=size_t(pitch)*p.height;
             if(f==SDL_PIXELFORMAT_NV12) need+=size_t(pitch)*((p.height+1)/2);
@@ -358,7 +243,7 @@ struct Viewer {
             frame=av_frame_alloc(); converted=av_frame_alloc(); packet=av_packet_alloc();
             require(frame && converted && packet,"Allocate decoder frames");
         }
-        // Copy into FFmpeg's padded packet storage; V4L2 buffers have no padding guarantee.
+        // Copy into FFmpeg's padded packet storage; capture buffers have no padding guarantee.
         av_packet_unref(packet);
         require(size<=INT32_MAX && av_new_packet(packet,int(size))==0,"Allocate JPEG packet");
         memcpy(packet->data,data,size);
@@ -391,27 +276,34 @@ struct Viewer {
 };
 static void help() {
     std::cout << "LLMon — direct USB capture viewer & low-latency KVM\n"
-        "Usage: llmon [--device /dev/video0] [--mode INDEX] [--fullscreen] [--vsync]\n"
+        "Usage: llmon [--device DEVICE] [--mode INDEX] [--fullscreen] [--vsync]\n"
         "             [--demo] [--frames COUNT] [--probe] [--help]\n"
         "             [--audio-device NAME] [--audio-output NAME] [--volume 0..100] [--no-audio] [--mute]\n"
         "             [--kvm TARGET] [--kvm-abs] [--kvm-grab] [--no-ms2130-tune]\n"
-        "             [--ms2130-hid /dev/videoN]  (open-ms2130 HID passthrough for the launcher)\n"
+        "             [--ms2130-hid DEVICE]  (open-ms2130 HID passthrough for the launcher)\n"
         "F / double click: fullscreen   V: VSync   P: pillarbox/stretch   Esc / Q: quit\n"
         "Up / Down / mouse wheel: volume   M: mute\n"
-        "KVM: --kvm udp://HOST[:5909] or --kvm serial:///dev/ttyUSB0[@9600]\n"
+        "DEVICE: /dev/videoN on Linux; on Windows the path --probe lists, or the device name\n"
+        "KVM: --kvm udp://HOST[:5909] or --kvm serial:///dev/ttyUSB0[@9600] (Windows: serial://COM3[@9600])\n"
         "     Right Ctrl (or Ctrl+Alt+G): grab / release keyboard & mouse\n"
         "Default: two requested capture buffers, latest frame only, VSync off.\n"
         "--probe prints JSON devices, audio inputs and serial ports; --demo needs no capture device.\n";
 }
 int main(int argc,char **argv) {
+    SDL_SetMainReady();
+#ifdef _WIN32
+    std::vector<std::string> args=win::utf8_args(argc,argv);
+#else
+    std::vector<std::string> args(argv,argv+argc);
+#endif
     try {
         std::string path,audio_source,audio_sink,kvm_target; int index=-1,limit=0,volume=70;
         bool demo=false,full=false,sync=false,no_audio=false,mute=false,control=false,kvm_abs=false,kvm_start_grab=false,ms2130_tune=true;
-        for(int i=1;i<argc;++i) {
-            std::string a=argv[i];
+        for(size_t i=1;i<args.size();++i) {
+            std::string a=args[i];
             if(a=="--help") { help(); return 0; }
             else if(a=="--probe") { probe(); return 0; }
-            else if(a=="--ms2130-hid" && i+1<argc) return ms2130::hid_passthrough(argv[i+1]);
+            else if(a=="--ms2130-hid" && i+1<args.size()) return ms2130::hid_passthrough(args[i+1]);
             else if(a=="--demo") demo=true;
             else if(a=="--fullscreen") full=true;
             else if(a=="--vsync") sync=true;
@@ -421,8 +313,8 @@ int main(int argc,char **argv) {
             else if(a=="--kvm-abs") kvm_abs=true;
             else if(a=="--kvm-grab") kvm_start_grab=true;
             else if(a=="--no-ms2130-tune") ms2130_tune=false;
-            else if((a=="--device" || a=="--mode" || a=="--frames" || a=="--audio-device" || a=="--audio-output" || a=="--volume" || a=="--kvm") && i+1<argc) {
-                std::string value=argv[++i];
+            else if((a=="--device" || a=="--mode" || a=="--frames" || a=="--audio-device" || a=="--audio-output" || a=="--volume" || a=="--kvm") && i+1<args.size()) {
+                std::string value=args[++i];
                 if(a=="--device") path=value;
                 else if(a=="--audio-device") audio_source=value;
                 else if(a=="--audio-output") audio_sink=value;
@@ -436,14 +328,19 @@ int main(int argc,char **argv) {
                 }
             } else throw std::runtime_error("Unknown or incomplete option: "+a);
         }
-        signal(SIGINT,stop); signal(SIGTERM,stop); signal(SIGPIPE,SIG_IGN);
+        signal(SIGINT,stop); signal(SIGTERM,stop);
+#ifdef _WIN32
+        signal(SIGBREAK,stop);
+#else
+        signal(SIGPIPE,SIG_IGN);
+#endif
         Capture cap;
         std::string card_name;
         Mode target_mode{};
         if(!demo) {
             if(path.empty()) {
                 auto ds=devices();
-                require(!ds.empty(),"No accessible V4L2 capture device. Check USB connection and device permissions; close other capture apps.");
+                require(!ds.empty(),"No accessible capture device. Check the USB connection and device permissions; close other capture apps.");
                 auto it=std::find_if(ds.begin(),ds.end(),[](const Device &d){
                     std::string s=d.name; std::transform(s.begin(),s.end(),s.begin(),[](unsigned char c){return std::tolower(c);});
                     return !d.ms.empty() && (s.find("hdmi")!=std::string::npos || s.find("capture")!=std::string::npos || s.find("uhd")!=std::string::npos);
@@ -484,7 +381,9 @@ int main(int argc,char **argv) {
             if(!audio.error.empty()) std::cerr << "Audio unavailable: " << audio.error << '\n';
         }
         audio.report();
-        std::string commands;
+        ControlInput control_input;
+        if(control) control_input.start();
+        std::vector<std::string> commands;
         av_log_set_level(AV_LOG_ERROR);
         double start=now_ms(),last_stats=start,last_frame=start,last_demo=0,age=0,work=0,next_reconnect=0;
         unsigned count=0,total=0,dropped=0,bad=0; bool age_valid=false,waiting=false,reconnecting=false,ms2130_tuned=false;
@@ -505,22 +404,15 @@ int main(int argc,char **argv) {
             next_reconnect=now_ms()+300;
             SDL_SetWindowTitle(view.window,"LLMon | Capture device disconnected — reconnecting...");
         };
-        if(!demo) std::cerr << path << "  " << cap.fmt.fmt.pix.width << 'x' << cap.fmt.fmt.pix.height << ' ' << fourcc(cap.fmt.fmt.pix.pixelformat) << ' ' << cap.fps << " fps, " << cap.buffers.size() << " driver buffers\n";
+        if(!demo) std::cerr << path << "  " << cap.fmt.width << 'x' << cap.fmt.height << ' ' << fourcc(cap.fmt.pixelformat) << ' ' << cap.fps << " fps, " << cap.buffers_text() << '\n';
         while(!stopped && (!limit || total<unsigned(limit))) {
             if(control) {
-                pollfd p{STDIN_FILENO,POLLIN,0};
-                if(poll(&p,1,0)>0 && (p.revents & (POLLIN|POLLHUP))) {
-                    char buf[256]; ssize_t n=read(STDIN_FILENO,buf,sizeof(buf));
-                    if(n<=0) control=false;
-                    else {
-                        commands.append(buf,size_t(n));
-                        size_t newline;
-                        while((newline=commands.find('\n'))!=std::string::npos) {
-                            audio.command(commands.substr(0,newline)); commands.erase(0,newline+1);
-                        }
-                        if(commands.size()>1024) commands.clear();
-                    }
+                if(!control_input.take(commands)) control=false;
+                for(auto &line : commands) {
+                    if(line=="quit") stopped=1;
+                    else audio.command(line);
                 }
+                commands.clear();
             }
             SDL_Event e;
             while(SDL_PollEvent(&e)) {
@@ -585,15 +477,9 @@ int main(int argc,char **argv) {
                         if(now<0) std::cerr << "open-ms2130: FRC mode toggle unavailable: " << why << '\n';
                         else std::cerr << "open-ms2130: " << (now ? "low-latency single-buffer (can tear)" : "tear-free double-buffer (+1 frame)") << '\n';
                     }
-                    if(k==SDLK_p && !demo && !reconnecting && cap.fd>=0) {
-                        v4l2_control ctrl{};
-                        ctrl.id=V4L2_CID_BACKLIGHT_COMPENSATION;
-                        if(ioctl(cap.fd,VIDIOC_G_CTRL,&ctrl)==0) {
-                            ctrl.value=ctrl.value ? 0 : 1;
-                            if(ioctl(cap.fd,VIDIOC_S_CTRL,&ctrl)==0) {
-                                std::cerr << "open-ms2130: aspect " << (ctrl.value ? "pillarbox" : "stretch") << '\n';
-                            }
-                        }
+                    if(k==SDLK_p && !demo && !reconnecting && cap.running()) {
+                        int v=cap.toggle_aspect();
+                        if(v>=0) std::cerr << "open-ms2130: aspect " << (v ? "pillarbox" : "stretch") << '\n';
                     }
                 }
                 if(e.type==SDL_MOUSEBUTTONDOWN && e.button.clicks==2) view.toggle_fullscreen();
@@ -608,7 +494,7 @@ int main(int argc,char **argv) {
                     size_t j=(y*640+x)*2; bool bar=((x+int(total)*8)%640)<32;
                     pattern[j]=pattern[j+2]=bar ? 235 : uint8_t(16+(x*160/640)); pattern[j+1]=uint8_t(64+y*128/360); pattern[j+3]=128;
                 }
-                v4l2_pix_format p{}; p.width=640; p.height=360; p.bytesperline=1280; p.pixelformat=V4L2_PIX_FMT_YUYV;
+                PixFormat p{640,360,1280,PIX_FMT_YUYV};
                 ready=view.upload(pattern.data(),pattern.size(),p);
             } else if(reconnecting) {
                 if(before>=next_reconnect) {
@@ -637,7 +523,7 @@ int main(int argc,char **argv) {
                                 audio_needs_reconnect=true;
                                 next_audio_reconnect=last_frame+500;
                             }
-                            std::cerr << "Reconnected: " << path << "  " << cap.fmt.fmt.pix.width << 'x' << cap.fmt.fmt.pix.height << ' ' << fourcc(cap.fmt.fmt.pix.pixelformat) << ' ' << cap.fps << " fps, " << cap.buffers.size() << " driver buffers\n";
+                            std::cerr << "Reconnected: " << path << "  " << cap.fmt.width << 'x' << cap.fmt.height << ' ' << fourcc(cap.fmt.pixelformat) << ' ' << cap.fps << " fps, " << cap.buffers_text() << '\n';
                         } catch(const std::exception &) {
                             cap.stop();
                         }
@@ -645,23 +531,18 @@ int main(int argc,char **argv) {
                 }
                 if(reconnecting) { SDL_Delay(10); continue; }
             } else {
-                pollfd p{cap.fd,POLLIN,0}; int r=poll(&p,1,kvm ? 1 : 2);
-                if(r<0 && errno!=EINTR) begin_reconnect(syserr("Wait for capture"));
-                else if(p.revents & (POLLERR|POLLHUP|POLLNVAL)) begin_reconnect("device disconnected or stopped streaming");
-                else if(p.revents & POLLIN) {
-                    try {
-                        v4l2_buffer b{};
-                        if(cap.latest(b,dropped)) {
-                            before=now_ms();
-                            age_valid=(b.flags & V4L2_BUF_FLAG_TIMESTAMP_MASK)==V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
-                            double stamp=b.timestamp.tv_sec*1000.+b.timestamp.tv_usec/1000.;
-                            age=before-stamp; age_valid=age_valid && stamp>0 && age>=0 && age<60000;
-                            if(!(b.flags & V4L2_BUF_FLAG_ERROR)) ready=view.upload(static_cast<uint8_t*>(cap.buffers[b.index].data),b.bytesused,cap.fmt.fmt.pix);
-                            cap.queue(b.index); if(!ready) ++bad;
-                        }
-                    } catch(const std::exception &e) {
-                        begin_reconnect(e.what());
+                try {
+                    Frame f;
+                    if(cap.next(kvm ? 1 : 2,f,dropped)) {
+                        before=now_ms();
+                        age_valid=f.age_valid; age=f.age_ms;
+                        try {
+                            if(!f.error) ready=view.upload(f.data,f.size,cap.fmt);
+                        } catch(...) { cap.release(f); throw; }
+                        cap.release(f); if(!ready) ++bad;
                     }
+                } catch(const std::exception &e) {
+                    begin_reconnect(e.what());
                 }
             }
             if(audio_needs_reconnect && !reconnecting && !audio.active()) {
