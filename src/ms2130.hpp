@@ -1,7 +1,7 @@
 #pragma once
 // MS2130 / open-ms2130 control over the stick's HID interface (IF 4). The platform files supply
-// find_usb(), usb_product(), usb_speed_mbps() and a Hid transport (libusb on Linux, the Windows
-// HID driver on Windows); the protocol below is shared.
+// find_usb(), usb_product(), is_open_fw(), usb_speed_mbps() and a Hid transport (libusb on Linux,
+// the Windows HID driver on Windows); the protocol below is shared.
 
 #include <cctype>
 #include <cstdint>
@@ -216,7 +216,7 @@ static bool tune_for_v4l2(const std::string &capture_path, int *prev_frc = nullp
 
     // open-ms2130 firmware already runs in native single-buffer low-latency mode with
     // dynamic input frame-rate matching and auto-bypass UVC BCSH; don't overwrite its timing.
-    if (usb_product(capture_path).rfind("open-ms2130", 0) == 0) {
+    if (is_open_fw(capture_path)) {
         std::string why;
         int prev = set_low_latency(capture_path, -1, &why);
         int now = prev >= 0 ? set_low_latency(capture_path, 1, &why) : -1;

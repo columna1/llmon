@@ -79,6 +79,35 @@ struct Handle {
     ~Handle() { if (h != INVALID_HANDLE_VALUE && h) CloseHandle(h); }
     bool ok() const { return h != INVALID_HANDLE_VALUE && h; }
 };
+// Device path of the stick's HID collection, interface 4 if it has several, or "".
+static std::wstring hid_path(DEVINST usb) {
+    GUID hid_guid;
+    HidD_GetHidGuid(&hid_guid);
+    HDEVINFO set = SetupDiGetClassDevsW(&hid_guid, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+    if (set == INVALID_HANDLE_VALUE) return {};
+    std::wstring best;
+    SP_DEVICE_INTERFACE_DATA ifd{};
+    ifd.cbSize = sizeof(ifd);
+    for (DWORD i = 0; SetupDiEnumDeviceInterfaces(set, nullptr, &hid_guid, i, &ifd); ++i) {
+        DWORD need = 0;
+        SetupDiGetDeviceInterfaceDetailW(set, &ifd, nullptr, 0, &need, nullptr);
+        if (!need) continue;
+        std::vector<uint8_t> buf(need);
+        auto *detail = reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_W *>(buf.data());
+        detail->cbSize = sizeof(*detail);
+        SP_DEVINFO_DATA info{};
+        info.cbSize = sizeof(info);
+        if (!SetupDiGetDeviceInterfaceDetailW(set, &ifd, detail, need, nullptr, &info)) continue;
+        DEVINST parent = 0;
+        if (!usb_device_node(info.DevInst, parent) || parent != usb) continue;
+        std::wstring path = detail->DevicePath;
+        bool if4 = upper(path).find(L"&MI_04") != std::wstring::npos;
+        if (best.empty() || if4) best = path;
+        if (if4) break;
+    }
+    SetupDiDestroyDeviceInfoList(set);
+    return best;
+}
 } // namespace winusb
 
 static UsbId find_usb(const std::string &capture_path) {
@@ -94,11 +123,32 @@ static UsbId find_usb(const std::string &capture_path) {
     return id;
 }
 
-// USB product string (iProduct) of the capture device ("open-ms2130" on our firmware), or "".
+// USB product string (iProduct) of the capture device ("open-ms2130" on our MS2130 build,
+// "MS2131 Capture" on the MS2131 one), or "".
 static inline std::string usb_product(const std::string &capture_path) {
     DEVINST usb = 0;
     if (!winusb::usb_node_for_capture(capture_path, usb)) return "";
     return win::utf8(winusb::string_property(usb, winusb::key_bus_reported_desc).c_str());
+}
+
+// USB manufacturer string (iManufacturer) of the capture device, or "". Windows keeps no device
+// property for it, so the HID driver is asked (opening it without read or write access is enough).
+static inline std::string usb_manufacturer(const std::string &capture_path) {
+    DEVINST usb = 0;
+    if (!winusb::usb_node_for_capture(capture_path, usb)) return "";
+    std::wstring path = winusb::hid_path(usb);
+    if (path.empty()) return "";
+    winusb::Handle h(CreateFileW(path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr));
+    wchar_t s[128] = {};
+    if (!h.ok() || !HidD_GetManufacturerString(h.h, s, sizeof(s) - sizeof(s[0]))) return "";
+    return win::utf8(s);
+}
+
+// open-ms2130 firmware: the manufacturer string is "open-ms2130" on every board, the product
+// string only on the MS2130.
+static inline bool is_open_fw(const std::string &capture_path) {
+    return usb_product(capture_path).rfind("open-ms2130", 0) == 0
+        || usb_manufacturer(capture_path).rfind("open-ms2130", 0) == 0;
 }
 
 // USB link speed of the capture device in Mbps (480 = USB 2.0 High-Speed, 5000+ = USB 3), or -1
@@ -162,33 +212,9 @@ struct Hid {
         if (!id.valid || !is_supported_ms213x(id.vid, id.pid, is_s) || (open_fw_only && is_s) ||
             !winusb::usb_node_for_capture(capture_path, usb))
             return;
-        GUID hid_guid;
-        HidD_GetHidGuid(&hid_guid);
-        HDEVINFO set = SetupDiGetClassDevsW(&hid_guid, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
-        if (set == INVALID_HANDLE_VALUE) { err = "cannot list HID devices"; return; }
-        std::wstring best;
-        SP_DEVICE_INTERFACE_DATA ifd{};
-        ifd.cbSize = sizeof(ifd);
-        for (DWORD i = 0; SetupDiEnumDeviceInterfaces(set, nullptr, &hid_guid, i, &ifd); ++i) {
-            DWORD need = 0;
-            SetupDiGetDeviceInterfaceDetailW(set, &ifd, nullptr, 0, &need, nullptr);
-            if (!need) continue;
-            std::vector<uint8_t> buf(need);
-            auto *detail = reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_W *>(buf.data());
-            detail->cbSize = sizeof(*detail);
-            SP_DEVINFO_DATA info{};
-            info.cbSize = sizeof(info);
-            if (!SetupDiGetDeviceInterfaceDetailW(set, &ifd, detail, need, nullptr, &info)) continue;
-            DEVINST parent = 0;
-            if (!winusb::usb_device_node(info.DevInst, parent) || parent != usb) continue;
-            std::wstring path = detail->DevicePath;
-            bool if4 = winusb::upper(path).find(L"&MI_04") != std::wstring::npos;
-            if (best.empty() || if4) best = path;
-            if (if4) break;
-        }
-        SetupDiDestroyDeviceInfoList(set);
-        if (best.empty()) { err = "no HID interface found on the stick"; return; }
-        dev.h = CreateFileW(best.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+        std::wstring path = winusb::hid_path(usb);
+        if (path.empty()) { err = "no HID interface found on the stick"; return; }
+        dev.h = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                             OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
         if (!dev.ok()) { err = "cannot open HID interface: " + win::error_text(GetLastError()); return; }
         PHIDP_PREPARSED_DATA pp = nullptr;

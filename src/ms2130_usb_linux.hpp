@@ -26,19 +26,31 @@ static inline int usb_speed_mbps(const std::string &dev_path) {
     return -1;
 }
 
-// USB product string of the device behind /dev/videoX ("open-ms2130" on our firmware), or "".
-static inline std::string usb_product(const std::string &dev_path) {
+// A USB string ("product", "manufacturer") of the device behind /dev/videoX, or "".
+static inline std::string usb_string(const std::string &dev_path, const char *attr) {
     std::error_code ec;
     auto sys = sysfs_device(dev_path, ec);
     if (ec) return "";
     for (int depth = 0; depth < 4; ++depth) {
-        std::ifstream f(sys / "product");
+        std::ifstream f(sys / attr);
         std::string s;
         if (std::getline(f, s) && !s.empty()) return s;
         if (!sys.has_parent_path() || sys == sys.parent_path()) break;
         sys = sys.parent_path();
     }
     return "";
+}
+
+// USB product string ("open-ms2130" on our MS2130 build, "MS2131 Capture" on the MS2131 one), or "".
+static inline std::string usb_product(const std::string &dev_path) {
+    return usb_string(dev_path, "product");
+}
+
+// open-ms2130 firmware: the manufacturer string is "open-ms2130" on every board, the product
+// string only on the MS2130.
+static inline bool is_open_fw(const std::string &dev_path) {
+    return usb_string(dev_path, "manufacturer").rfind("open-ms2130", 0) == 0
+        || usb_product(dev_path).rfind("open-ms2130", 0) == 0;
 }
 
 [[maybe_unused]] static bool read_sysfs_hex(const std::filesystem::path &p, uint16_t &out) {
