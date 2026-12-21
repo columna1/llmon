@@ -1,5 +1,6 @@
 CXX ?= c++
 PKG_CONFIG ?= pkg-config
+OBJDUMP ?= objdump
 CXXFLAGS ?= -O3 -g
 CXXFLAGS += -std=c++17 -Wall -Wextra -Wpedantic
 SOURCES = src/main.cpp src/platform.hpp src/audio.hpp src/kvm.hpp src/ms2130.hpp
@@ -31,12 +32,19 @@ build/llmon$(EXE): $(SOURCES)
 ifeq ($(OS),Windows_NT)
 	@# Copy the MSYS2 DLLs next to the program so it also runs outside the MSYS2 shell.
 	-@ldd $@ 2>/dev/null | awk '/\/(ucrt64|clang64|mingw64)\/bin\//{print $$3}' | xargs -r cp -u -t build/
+	@# MSYS2's SDL2 is sdl2-compat, which loads SDL3.dll at run time (ldd doesn't list it).
+	-@[ -f build/SDL2.dll ] && [ -f "$(MSYSTEM_PREFIX)/bin/SDL3.dll" ] && cp -u "$(MSYSTEM_PREFIX)/bin/SDL3.dll" build/ || true
+
+# A folder and zip with run.cmd, the launcher, llmon.exe and its DLLs, for PCs without MSYS2.
+# Cross builds: make dist OS=Windows_NT ... OBJDUMP=llvm-objdump DLL_DIRS="<sysroot>/ucrt64/bin <toolchain DLLs>"
+dist: build/llmon$(EXE)
+	OBJDUMP="$(OBJDUMP)" tools/package-windows.sh $(DLL_DIRS)
 endif
 
 check: build/llmon$(EXE)
 	python3 -m unittest discover -s tests -v
 
 clean:
-	rm -rf build
+	rm -rf build dist
 
-.PHONY: all check clean
+.PHONY: all check clean dist

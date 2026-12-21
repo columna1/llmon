@@ -25,7 +25,7 @@ LLMon shows what your capture card sees with as little delay as possible. A smal
 
 ![The LLMon launcher](docs/screenshots/launcher.png)
 
-The first launch compiles the viewer. Pick your capture device, check the recommended video mode and click **Open live view**. **Try demo** shows a test pattern (no sound) and needs no hardware. **Refresh** rescans after you plug in a card.
+The first launch compiles the viewer. On Windows, see [Windows](#windows): unzip the ready-made build and double-click `run.cmd`. Pick your capture device, check the recommended video mode and click **Open live view**. **Try demo** shows a test pattern (no sound) and needs no hardware. **Refresh** rescans after you plug in a card.
 
 - **Video mode**: the recommendation favors frame rate (scored up to 120 fps), then 1080p (it avoids anything above 1080p, such as 4K, by default), then uncompressed formats over MJPEG at similar sizes. You can pick any other mode.
 - **Capture audio**: by default LLMon uses the audio input whose name matches the capture card. It never falls back to an unrelated microphone. Pick an input yourself if matching fails, or choose **Off**.
@@ -45,17 +45,45 @@ sudo apt install build-essential pkg-config libsdl2-dev libavcodec-dev libavutil
 
 ### Windows
 
-LLMon builds with [MSYS2](https://www.msys2.org/) on Windows 10 or 11. Capture uses Media Foundation, and the open-ms2130 controls use Windows' own HID driver, so libusb and Zadig aren't needed. In an MSYS2 **UCRT64** shell:
+LLMon runs on Windows 10 and 11. Capture uses Media Foundation, and the open-ms2130 controls use Windows' own HID driver, so you don't need libusb, Zadig or a driver swap.
+
+**Running LLMon (no compiler needed):**
+
+1. Install [Python 3](https://www.python.org/downloads/windows/) for the launcher, with the installer's defaults (they include Tk). Or run `winget install Python.Python.3.13` in a terminal.
+2. Download `llmon-windows.zip` from the [releases page](https://github.com/columna1/llmon/releases) (or build it yourself, below).
+3. Unzip it to a folder **on a local disk**, for example `C:\llmon`. Windows won't open cameras for a program on a network drive or share. The launcher then says *Cannot open this device: … Element not found*.
+4. Double-click `run.cmd`. If SmartScreen says "Windows protected your PC", click **More info › Run anyway** (LLMon isn't code-signed).
+5. If no device opens, allow camera access for desktop apps: **Settings › Privacy & security › Camera**, turn on **Camera access** and **Let desktop apps access your camera**.
+
+The folder has `run.cmd` and the launcher at the top, and `build\llmon.exe` with the DLLs it needs. Keep that layout: the launcher runs `build\llmon.exe`.
+
+**Command line:** in a terminal in the LLMon folder, `build\llmon.exe --probe` lists devices, modes, audio inputs and COM ports. `build\llmon.exe --help` lists the options, which work as they do on Linux. Devices are named by the path `--probe` lists (a long `\\?\usb#vid_…` link), and `--device` also takes the device name, for example `build\llmon.exe --device open-ms2130`. KVM serial adapters are COM ports: `--kvm serial://COM3@9600`. The title bar shows capture age only when the driver timestamps frames, which needs Windows 10 version 1803 or newer.
+
+**Building on Windows** with [MSYS2](https://www.msys2.org/):
+
+1. Install MSYS2, then open **MSYS2 UCRT64** from the Start menu. It must be the UCRT64 shell, not "MSYS2 MSYS".
+2. Install the tools and libraries, then get and build LLMon:
+   ```sh
+   pacman -S --needed git make mingw-w64-ucrt-x86_64-{gcc,pkgconf,SDL2,ffmpeg,python,tk}
+   git clone https://github.com/columna1/llmon.git
+   cd llmon
+   make
+   ./run.sh
+   ```
+3. `make` copies the DLLs the viewer needs into `build/`, so `run.cmd` also works from Explorer. It uses MSYS2's Python or a python.org one.
+4. `make dist` builds `dist/llmon-windows/` and `dist/llmon-windows.zip`: `run.cmd`, the launcher and `build\llmon.exe` with every DLL it needs, ready to copy to a PC without MSYS2.
+
+MSYS2's `SDL2` package is sdl2-compat, which runs SDL2 programs on SDL3. It loads `SDL3.dll` at run time, so `make` and `make dist` copy that DLL too.
+
+**Cross-compiling from Linux:** use [llvm-mingw](https://github.com/mstorsjo/llvm-mingw/releases) (the `ucrt` build) and a sysroot made by extracting the MSYS2 `mingw-w64-ucrt-x86_64-SDL2` and `mingw-w64-ucrt-x86_64-ffmpeg` packages, with their dependencies, from [the UCRT64 repository](https://mirror.msys2.org/mingw/ucrt64/) into one folder (`$MSYS` below). With llvm-mingw's `bin` on `PATH`:
 
 ```sh
-pacman -S --needed make mingw-w64-ucrt-x86_64-{gcc,pkgconf,SDL2,ffmpeg,python,tk}
-make
-./run.sh
+make dist OS=Windows_NT CXX=x86_64-w64-mingw32-clang++ OBJDUMP=llvm-objdump \
+     PKG_CONFIG_LIBDIR=$MSYS/ucrt64/lib/pkgconfig PKG_CONFIG_SYSROOT_DIR=$MSYS \
+     DLL_DIRS="$MSYS/ucrt64/bin $LLVM_MINGW/x86_64-w64-mingw32/bin"
 ```
 
-`make` also copies the DLLs the viewer needs into `build/`. After that you can start LLMon from Explorer with `run.cmd`, which uses MSYS2's Python or a python.org one with Tk. `run.cmd --probe` and the other command-line options work as they do on Linux.
-
-On Windows, devices are named by the path `--probe` lists (a long `\\?\usb#vid_…` link), and `--device` also takes the device name, for example `--device open-ms2130`. KVM serial adapters are COM ports: `--kvm serial://COM3@9600`. Windows has to allow desktop apps to use the camera (Settings › Privacy & security › Camera). The title bar shows capture age only when the driver timestamps frames, which needs Windows 10 version 1803 or newer.
+`DLL_DIRS` are the folders `make dist` takes DLLs from: the sysroot's, and llvm-mingw's runtime (`libc++.dll`, `libunwind.dll`).
 
 ## Command line
 
@@ -167,7 +195,9 @@ References: [V4L2 buffers and timestamps](https://www.kernel.org/doc/html/v4.11/
 ## Troubleshooting
 
 - **No device in the launcher**: the card may be disconnected, your user may not have permission for `/dev/video*`, or the node may be hidden by a container or sandbox. LLMon doesn't change permissions or need root. Metadata-only V4L2 nodes are skipped on purpose. On Windows, check that camera access for desktop apps is allowed in the privacy settings.
-- **Device busy**: close OBS, browser camera previews, or anything else using the card.
+- **Windows: "Cannot open this device: … Element not found"**: LLMon is running from a network drive or share. Copy the folder to a local disk.
+- **Windows: "access denied"**: allow camera access for desktop apps in Settings › Privacy & security › Camera.
+- **Device busy**: close OBS, the Camera app, browser camera previews, or anything else using the card.
 - **No sound**: check the device names with `--probe` and pass one with `--audio-device`. If audio can't open, the viewer reports why and keeps showing video.
 - **Black screen, stalls or garbled MJPEG on an open-ms2130 stick**: check the **Status** tab first. These are often firmware or HDMI-source issues, not viewer issues.
 
