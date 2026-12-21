@@ -6,6 +6,7 @@ import random
 import subprocess
 import sys
 import unittest
+from unittest.mock import MagicMock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -91,6 +92,26 @@ class LauncherTests(unittest.TestCase):
         with self.assertRaises(S.StickError):
             S.Stick(BIN, "/dev/llmon-missing-device").status()
 
+    def test_edid_upload_holds_one_session_until_verified(self):
+        edid = bytes(range(256))
+        for corrupt in (False, True):
+            with self.subTest(corrupt=corrupt), patch.object(subprocess, "Popen") as popen:
+                proc = popen.return_value.__enter__.return_value
+                reads = [bytes([0xa3, 4, o]) + edid[o:o + 5] for o in range(0, 256, 5)]
+                if corrupt:
+                    reads[-1] = bytes([0xa3, 4, 255, 0])
+                replies = [bytes([0xa3, 1])] * 52 + reads + [bytes([0xa3, 3, 0])]
+                proc.stdout.readline.side_effect = ["OK " + r.ljust(8, b"\0").hex() for r in replies]
+                stick = S.Stick("viewer", "device")
+                if corrupt:
+                    with self.assertRaisesRegex(S.StickError, "verify failed"):
+                        stick.edid_apply(edid, True)
+                else:
+                    stick.edid_apply(edid, True)
+                popen.assert_called_once()
+                writes = [c.args[0] for c in proc.stdin.write.call_args_list]
+                self.assertEqual([w for w in writes if " a303" in w], [] if corrupt else ["3000 a30302\n"])
+
     def test_status_description(self):
         s = {"proto": 10, "flags": 0x01 | 0x20 | 0x08, "in_w": 1920, "in_h": 1080, "cs": 0, "ticks": 400000,
              "clk_raw": 25344, "audio_rate": 48000, "mute": 0, "audio_alt": 0, "fmt": 1, "frame": 1,
@@ -103,6 +124,47 @@ class LauncherTests(unittest.TestCase):
         self.assertIn("YUY2 1920×1080 @ 60.00 fps, streaming live", rows["UVC output"])
         self.assertIn("git 1234abcd", rows["Firmware"])
         self.assertNotIn("Input fit", rows)
+
+    def test_status_1440p_and_monitor_edid(self):
+        s = {"proto": 15, "flags": 0x20 | 0x08, "in_w": 0, "in_h": 0, "cs": 0, "ticks": 0, "clk_raw": 0,
+             "audio_rate": 48000, "mute": 0, "audio_alt": 0, "fmt": 1, "frame": 15, "interval": 333333,
+             "uid_valid": 1, "low_latency": 0, "build_flags": 0, "edid_flags": 0x23, "cfg": {}}
+        rows = dict(S.describe(s))
+        self.assertIn("YUY2 2560×1440 @ 30.00 fps", rows["UVC output"])
+        self.assertEqual(rows["EDID"], "from the monitor on HDMI OUT")
+
+    def test_poll_keeps_running_with_combobox_dropdown_open(self):
+        window = S.SettingsWindow.__new__(S.SettingsWindow)
+        window.tk = MagicMock()
+        window.tk.call.return_value = ".live.popdown.f.l"
+        window.closed = False
+        window.after = MagicMock()
+        window.results = S.queue.Queue()
+        live, saved, other = MagicMock(), MagicMock(), MagicMock()
+        live.__str__.return_value = ".live"
+        saved.__str__.return_value = ".saved"
+        other.__str__.return_value = ".other"
+        choices = {1: "On", 0: "Off"}
+        window.setting_widgets = {1: (live, saved, choices, 4, True),
+                                  2: (other, MagicMock(), choices, 5, True)}
+        window.hidden_rows = {}
+        status = {"proto": 15, "cfg": {1: 1, 2: 0}}
+        window.results.put((window._show_settings, status, None, False, None))
+        window._poll()
+        live.current.assert_not_called()
+        other.current.assert_called_once_with(1)
+        window.after.assert_called_once_with(100, window._poll)
+
+    def test_setting_choices(self):
+        choices = {key: c for key, _label, c, *_ in S.SETTINGS}
+        for key, c in choices.items():
+            values = list(c)
+            for i, v in enumerate(values):
+                self.assertEqual(S.listed(c, v), i, (hex(key), v))
+        level = choices[0x08]
+        self.assertEqual([level[v] for v in (0x7F, 0x79, 0x65, 0x30, 0)], ["+6 dB", "0 dB", "-20 dB", "-73 dB", "Mute"])
+        self.assertEqual(list(level.values())[S.listed(level, 0x2F)], "Mute")
+        self.assertNotIn(0xFF, level)  # 0xFF = not saved
 
     def test_status_out_of_range(self):
         s = {"proto": 11, "flags": 0x01 | 0x20 | 0x08 | 0x10, "in_w": 0, "in_h": 0, "cs": 0, "ticks": 800000,
