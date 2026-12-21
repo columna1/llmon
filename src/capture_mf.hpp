@@ -39,7 +39,7 @@ static void startup() {
         // MTA on the main thread, before SDL, so reader callbacks never need a message pump.
         HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) throw std::runtime_error(hr_text("COM initialisation", hr));
-        check(MFStartup(MF_VERSION, MFSTARTUP_LITE), "Media Foundation startup");
+        check(MFStartup(MF_VERSION, MFSTARTUP_FULL), "Media Foundation startup");
         return true;
     }();
     (void)done;
@@ -110,6 +110,49 @@ static std::vector<NativeMode> native_modes(IMFMediaSource *src) {
         if (!dup) out.push_back({m, i});
     }
     return out;
+}
+// Camera activation fails with ERROR_NOT_FOUND when the program runs from a network share.
+static bool exe_on_network_drive() {
+    wchar_t p[MAX_PATH] = {};
+    DWORD n = GetModuleFileNameW(nullptr, p, MAX_PATH);
+    if (n < 3) return false;
+    if (p[0] == L'\\' && p[1] == L'\\') return true;
+    const wchar_t root[4] = {p[0], L':', L'\\', 0};
+    return p[1] == L':' && GetDriveTypeW(root) == DRIVE_REMOTE;
+}
+// Why a source yielded no usable modes: every native media type and the reason it was skipped.
+static void explain_no_modes(IMFMediaSource *src, const std::string &name) {
+    std::fprintf(stderr, "%s: no usable native media types\n", name.c_str());
+    Com<IMFPresentationDescriptor> pd;
+    HRESULT hr = src->CreatePresentationDescriptor(pd.put());
+    if (FAILED(hr)) { std::fprintf(stderr, "  %s\n", hr_text("CreatePresentationDescriptor", hr).c_str()); return; }
+    DWORD streams = 0;
+    pd->GetStreamDescriptorCount(&streams);
+    for (DWORD s = 0; s < streams; ++s) {
+        BOOL selected = FALSE;
+        Com<IMFStreamDescriptor> sd;
+        Com<IMFMediaTypeHandler> handler;
+        DWORD n = 0;
+        if (FAILED(pd->GetStreamDescriptorByIndex(s, &selected, sd.put())) || FAILED(sd->GetMediaTypeHandler(handler.put())) ||
+            FAILED(handler->GetMediaTypeCount(&n))) { std::fprintf(stderr, "  stream %lu: unreadable\n", (unsigned long)s); continue; }
+        std::fprintf(stderr, "  stream %lu%s: %lu media types\n", (unsigned long)s, selected ? " (selected)" : "", (unsigned long)n);
+        for (DWORD i = 0; i < n; ++i) {
+            Com<IMFMediaType> t;
+            GUID sub{}, major{};
+            if (FAILED(handler->GetMediaTypeByIndex(i, t.put())) || FAILED(t->GetGUID(MF_MT_SUBTYPE, &sub))) {
+                std::fprintf(stderr, "    #%lu: no subtype\n", (unsigned long)i); continue;
+            }
+            t->GetGUID(MF_MT_MAJOR_TYPE, &major);
+            UINT32 w = 0, h = 0, num = 0, den = 0;
+            MFGetAttributeSize(t.p, MF_MT_FRAME_SIZE, &w, &h);
+            MFGetAttributeRatio(t.p, MF_MT_FRAME_RATE, &num, &den);
+            char fcc[5] = {char(sub.Data1), char(sub.Data1 >> 8), char(sub.Data1 >> 16), char(sub.Data1 >> 24), 0};
+            for (char &c : fcc) if (c && (c < 32 || c > 126)) c = '?';
+            std::fprintf(stderr, "    #%lu: major %08lx subtype {%08lx-%04x-%04x-%02x%02x...} '%s' %ux%u %u/%u%s\n", (unsigned long)i,
+                         (unsigned long)major.Data1, (unsigned long)sub.Data1, sub.Data2, sub.Data3, sub.Data4[0], sub.Data4[1], fcc,
+                         w, h, num, den, pixel_format(sub) ? "" : "  (unsupported subtype)");
+        }
+    }
 }
 static std::vector<Mode> plain(const std::vector<NativeMode> &ns) {
     std::vector<Mode> out;
@@ -201,16 +244,26 @@ struct ReaderCallback final : IMFSourceReaderCallback {
 };
 } // namespace mf
 
-static std::vector<Device> devices() {
+// want, when given, picks devices by path and name before they are opened: activating a camera
+// is slow (and turns its light on), so the reconnect loop opens only the one it lost.
+static std::vector<Device> devices(const DeviceFilter &want = {}) {
     std::vector<Device> out;
     try {
         mf::DeviceList list;
         for (UINT32 i = 0; i < list.count; ++i) {
             Device d{list.link(i), list.name(i), {}};
+            if (want && !want(d.path, d.name)) continue;
             mf::Com<IMFMediaSource> src;
-            if (SUCCEEDED(list.items[i]->ActivateObject(IID_PPV_ARGS(src.put())))) {
+            HRESULT hr = list.items[i]->ActivateObject(IID_PPV_ARGS(src.put()));
+            if (SUCCEEDED(hr)) {
                 d.ms = mf::plain(mf::native_modes(src.p));
+                if (d.ms.empty()) mf::explain_no_modes(src.p, d.name);
                 list.items[i]->ShutdownObject();
+            } else {
+                const char *hint = hr == E_ACCESSDENIED ? " (camera access for desktop apps is off in Windows privacy settings?)"
+                                   : mf::exe_on_network_drive() ? " (Windows won't open cameras for a program on a network drive: copy LLMon to a local disk)"
+                                   : "";
+                std::fprintf(stderr, "%s: %s%s\n", d.name.c_str(), mf::hr_text("cannot open the device", hr).c_str(), hint);
             }
             if (!d.path.empty()) out.push_back(d);
         }

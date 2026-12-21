@@ -15,6 +15,7 @@ extern "C" {
 #include <csignal>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <iomanip>
 #include <limits>
 #include <iostream>
@@ -105,6 +106,8 @@ static int find_matching_mode(const std::vector<Mode> &ms, const Mode &target) {
     return best>=0 ? best : best_mode(ms);
 }
 struct Device { std::string path, name; std::vector<Mode> ms; };
+// Picks devices by path and name before they are opened (empty: all).
+using DeviceFilter = std::function<bool(const std::string &path, const std::string &name)>;
 // Each backend provides devices(), serial_devices(), Frame and Capture.
 #ifdef _WIN32
 #include "capture_mf.hpp"
@@ -514,7 +517,10 @@ int main(int argc,char **argv) {
             } else if(reconnecting) {
                 if(before>=next_reconnect) {
                     next_reconnect=before+500;
-                    auto ds=devices();
+                    // Open only the lost device (same path, or same name after re-enumeration).
+                    auto ds=devices([&](const std::string &p,const std::string &n){
+                        return p==path || (!card_name.empty() && n==card_name);
+                    });
                     const Device *found=nullptr;
                     for(const auto &d : ds) {
                         if(d.path==path && !d.ms.empty() && (card_name.empty() || d.name==card_name)) { found=&d; break; }

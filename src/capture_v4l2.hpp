@@ -52,7 +52,8 @@ static std::vector<Mode> modes(int fd) {
     }
     return out;
 }
-static std::vector<Device> devices() {
+// want, when given, picks devices by path and name before their modes are queried.
+static std::vector<Device> devices(const DeviceFilter &want = {}) {
     std::vector<Device> out;
     std::error_code ec;
     for (auto &e : std::filesystem::directory_iterator("/dev",ec)) {
@@ -62,7 +63,8 @@ static std::vector<Device> devices() {
         v4l2_capability c{};
         if (ctl(fd,VIDIOC_QUERYCAP,&c)==0) {
             uint32_t caps=(c.capabilities & V4L2_CAP_DEVICE_CAPS) ? c.device_caps : c.capabilities;
-            if ((caps & V4L2_CAP_VIDEO_CAPTURE) && (caps & V4L2_CAP_STREAMING))
+            if ((caps & V4L2_CAP_VIDEO_CAPTURE) && (caps & V4L2_CAP_STREAMING) &&
+                (!want || want(e.path().string(),reinterpret_cast<char*>(c.card))))
                 out.push_back({e.path().string(),reinterpret_cast<char*>(c.card),modes(fd)});
         }
         close(fd);
