@@ -9,6 +9,7 @@
 #include <hidclass.h>
 #include <usbioctl.h>
 #include <cwctype>
+#include <cstdio>
 
 namespace ms2130 {
 namespace winusb {
@@ -108,6 +109,18 @@ static std::wstring hid_path(DEVINST usb) {
     SetupDiDestroyDeviceInfoList(set);
     return best;
 }
+
+// Match open-ms2130-ctl's per-session mutex. Hash UTF-16 code units with ASCII case folding.
+static HANDLE open_hid_mutex(const std::wstring &path) {
+    uint64_t hash = 14695981039346656037ULL;
+    for (wchar_t c : path) {
+        if (c >= L'A' && c <= L'Z') c += L'a' - L'A';
+        hash = (hash ^ c) * 1099511628211ULL;
+    }
+    char name[64];
+    std::snprintf(name, sizeof(name), "Local\\open-ms2130-hid-%016llx", static_cast<unsigned long long>(hash));
+    return CreateMutexA(nullptr, FALSE, name);
+}
 } // namespace winusb
 
 static UsbId find_usb(const std::string &capture_path) {
@@ -194,12 +207,13 @@ static inline int usb_speed_mbps(const std::string &capture_path) {
     }
 }
 
-// The stick's HID collection (interface 4), opened shared: Windows' HID driver serialises
-// feature requests, so the viewer, the settings window and other tools can all use it at once.
+// Hold the lock for the whole command or launcher batch, including SET/GET retries.
+// Keep reply checks for clients that don't participate in the mutex protocol.
 struct Hid {
     // Other programs can use the interface between our SET_REPORT and GET_REPORT (see hid_xfer).
     static constexpr bool shared = true;
-    winusb::Handle dev;
+    winusb::Handle dev, mutex;
+    bool claimed = false;
     bool is_s = false;
     size_t report_len = 0;
     uint8_t report_id = 0;
@@ -236,8 +250,15 @@ struct Hid {
         } else report_id = is_s ? 0x01 : 0x00;
         // Report ID byte + payload: 8 bytes on the MS2130, 64 on the MS2130S.
         if (report_len < 2) report_len = is_s ? 65 : 9;
+        mutex.h = winusb::open_hid_mutex(path);
+        if (!mutex.ok()) { err = "cannot create HID mutex: " + win::error_text(GetLastError()); return; }
+        DWORD result = WaitForSingleObject(mutex.h, 3000);
+        if (result == WAIT_OBJECT_0 || result == WAIT_ABANDONED) claimed = true;
+        else if (result == WAIT_TIMEOUT) err = "HID interface busy (mutex timeout)";
+        else err = "cannot acquire HID mutex: " + win::error_text(GetLastError());
     }
-    bool ready() const { return dev.ok(); }
+    ~Hid() { if (claimed) ReleaseMutex(mutex.h); }
+    bool ready() const { return claimed; }
 
     // Returns the byte count, or -(Win32 error).
     int ioctl(DWORD code, uint8_t *buf, DWORD len, unsigned timeout_ms) {
