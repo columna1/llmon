@@ -104,6 +104,17 @@ class LauncherTests(unittest.TestCase):
         self.assertIn("git 1234abcd", rows["Firmware"])
         self.assertNotIn("Input fit", rows)
 
+    def test_setting_choices(self):
+        choices = {key: c for key, _label, c, *_ in S.SETTINGS}
+        for key, c in choices.items():
+            values = list(c)
+            for i, v in enumerate(values):
+                self.assertEqual(S.listed(c, v), i, (hex(key), v))
+        level = choices[0x08]
+        self.assertEqual([level[v] for v in (0x7F, 0x79, 0x65, 0x30, 0)], ["+6 dB", "0 dB", "-20 dB", "-73 dB", "Mute"])
+        self.assertEqual(list(level.values())[S.listed(level, 0x2F)], "Mute")
+        self.assertNotIn(0xFF, level)  # 0xFF = not saved
+
     def test_status_out_of_range(self):
         s = {"proto": 11, "flags": 0x01 | 0x20 | 0x08 | 0x10, "in_w": 0, "in_h": 0, "cs": 0, "ticks": 800000,
              "clk_raw": 40550, "audio_rate": 48000, "mute": 0, "audio_alt": 0, "fmt": 2, "frame": 1,
