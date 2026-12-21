@@ -175,9 +175,10 @@ static void probe() {
         if (!first) std::cout << ',';
         first=false;
         std::string product=ms2130::usb_product(d.path);
-        std::cout << "{\"path\":" << json(d.path) << ",\"name\":" << json(d.name) << ",\"recommended\":" << best_mode(d.ms, ms2130::is_open_fw(d.path))
+        const bool open_fw=ms2130::is_open_fw(d.path);
+        std::cout << "{\"path\":" << json(d.path) << ",\"name\":" << json(d.name) << ",\"recommended\":" << best_mode(d.ms, open_fw)
             << ",\"usb_speed_mbps\":" << ms2130::usb_speed_mbps(d.path) << ",\"usb_product\":" << json(product)
-            << ",\"open_ms2130\":" << (ms2130::is_open_fw(d.path) ? "true" : "false") << ",\"modes\":[";
+            << ",\"open_ms2130\":" << (open_fw ? "true" : "false") << ",\"modes\":[";
         for (size_t i=0; i<d.ms.size(); ++i) {
             auto m=d.ms[i]; if(i) std::cout << ',';
             std::cout << "{\"index\":"<<i<<",\"width\":"<<m.width<<",\"height\":"<<m.height

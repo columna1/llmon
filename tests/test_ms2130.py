@@ -133,6 +133,28 @@ class LauncherTests(unittest.TestCase):
         self.assertIn("YUY2 2560×1440 @ 30.00 fps", rows["UVC output"])
         self.assertEqual(rows["EDID"], "from the monitor on HDMI OUT")
 
+    def test_poll_keeps_running_with_combobox_dropdown_open(self):
+        window = S.SettingsWindow.__new__(S.SettingsWindow)
+        window.tk = MagicMock()
+        window.tk.call.return_value = ".live.popdown.f.l"
+        window.closed = False
+        window.after = MagicMock()
+        window.results = S.queue.Queue()
+        live, saved, other = MagicMock(), MagicMock(), MagicMock()
+        live.__str__.return_value = ".live"
+        saved.__str__.return_value = ".saved"
+        other.__str__.return_value = ".other"
+        choices = {1: "On", 0: "Off"}
+        window.setting_widgets = {1: (live, saved, choices, 4, True),
+                                  2: (other, MagicMock(), choices, 5, True)}
+        window.hidden_rows = {}
+        status = {"proto": 15, "cfg": {1: 1, 2: 0}}
+        window.results.put((window._show_settings, status, None, False, None))
+        window._poll()
+        live.current.assert_not_called()
+        other.current.assert_called_once_with(1)
+        window.after.assert_called_once_with(100, window._poll)
+
     def test_setting_choices(self):
         choices = {key: c for key, _label, c, *_ in S.SETTINGS}
         for key, c in choices.items():

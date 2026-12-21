@@ -24,7 +24,8 @@ EDID_SOURCES = ["built-in", "uploaded (until replug)", "saved custom (loaded at 
 SAVE_ERRORS = {1: "no settings store (flash smaller than 128 KB)", 2: "flash write/verify failed", 3: "unknown field"}
 
 # 3.5 mm output level on the MS2131: 1 dB steps, 0x79 = 0 dB, mute below 0x30
-JACK_LEVELS = {v: f"{v - 0x79:+d} dB" if v != 0x79 else "0 dB" for v in range(0x7F, 0x2F, -1)} | {0: "Mute"}
+JACK_LEVELS = {v: f"{v - 0x79:+d} dB" if v != 0x79 else "0 dB" for v in range(0x7F, 0x2F, -1)}
+JACK_LEVELS[0] = "Mute"
 
 # key, label, {value: text}, minimum status protocol, live value changeable
 SETTINGS = [
