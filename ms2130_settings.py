@@ -356,13 +356,19 @@ class SettingsWindow(tk.Toplevel):
         for key, (live, saved, proto, live_ok) in self.setting_widgets.items():
             v, sv = cfg.get(key), cfg.get(key | CFG_SAVED)
             ok = s["proto"] >= proto and v is not None
-            if live.focus_get() not in (live, saved):  # don't fight an open dropdown
+            if not self._has_focus(live, saved):  # don't fight an open dropdown
                 if v is not None:
                     live.current(0 if v else 1)
                 if sv is not None:
                     saved.current(0 if sv == 0xFF else 1 if sv else 2)
             live.configure(state="readonly" if ok and live_ok else "disabled")
             saved.configure(state="readonly" if ok and sv is not None else "disabled")
+
+    def _has_focus(self, *widgets):
+        """Whether one of the widgets or its open dropdown list has the focus. Tkinter's focus_get()
+        raises KeyError for that list, which would end the refresh loop."""
+        focus = str(self.tk.call("focus"))
+        return any(focus == str(w) or focus.startswith(f"{w}.") for w in widgets)
 
     def _set_live(self, key):
         live = self.setting_widgets[key][0]
