@@ -101,8 +101,8 @@ static std::vector<Mode> modes(int fd) {
     }
     return out;
 }
-static int best_mode(const std::vector<Mode> &ms, const std::string &card_name = "") {
-    if (card_name.find("open-ms2130") != std::string::npos) {
+static int best_mode(const std::vector<Mode> &ms, bool open_fw = false) {
+    if (open_fw) {
         for (size_t i = 0; i < ms.size(); ++i) {
             if (ms[i].width == 1920 && ms[i].height == 1080 && std::abs(ms[i].fps() - 60.0) < 1.0 && ms[i].format != V4L2_PIX_FMT_MJPEG)
                 return int(i);
@@ -175,9 +175,9 @@ static void probe() {
         if (!first) std::cout << ',';
         first=false;
         std::string product=ms2130::usb_product(d.path);
-        std::cout << "{\"path\":" << json(d.path) << ",\"name\":" << json(d.name) << ",\"recommended\":" << best_mode(d.ms, d.name)
+        std::cout << "{\"path\":" << json(d.path) << ",\"name\":" << json(d.name) << ",\"recommended\":" << best_mode(d.ms, ms2130::is_open_fw(d.path))
             << ",\"usb_speed_mbps\":" << ms2130::usb_speed_mbps(d.path) << ",\"usb_product\":" << json(product)
-            << ",\"open_ms2130\":" << (product.rfind("open-ms2130",0)==0 ? "true" : "false") << ",\"modes\":[";
+            << ",\"open_ms2130\":" << (ms2130::is_open_fw(d.path) ? "true" : "false") << ",\"modes\":[";
         for (size_t i=0; i<d.ms.size(); ++i) {
             auto m=d.ms[i]; if(i) std::cout << ',';
             std::cout << "{\"index\":"<<i<<",\"width\":"<<m.width<<",\"height\":"<<m.height
@@ -222,7 +222,7 @@ struct Capture {
             v4l2_capability cap{};
             if(ctl(fd,VIDIOC_QUERYCAP,&cap)==0) card=reinterpret_cast<char*>(cap.card);
             auto ms=modes(fd);
-            if(index<0) index=best_mode(ms, card);
+            if(index<0) index=best_mode(ms, ms2130::is_open_fw(path));
             require(index>=0 && size_t(index)<ms.size(),"No supported capture mode. Use --probe to inspect devices.");
             auto m=ms[index];
             mode=m;
