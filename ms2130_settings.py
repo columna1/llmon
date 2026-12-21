@@ -143,16 +143,39 @@ class Stick:
 
     def edid_apply(self, e, save):
         """Stage e, verify the staging buffer, then apply (and with save, make it the boot EDID)."""
-        self.xfer([bytes([OP_EDID, 1, o]) + e[o:o + 5] for o in range(0, 256, 5)])
-        if self.edid_read(0x04) != e:
-            raise StickError("EDID upload verify failed (staging buffer differs)")
-        self._edid_apply_op(0x02 if save else 0x00)
+        if len(e) != 256:
+            raise StickError("expected a 256-byte EDID")
+        # One passthrough process holds the device lock across all three steps.
+        # Never queue the apply until every staged byte has been checked.
+        with subprocess.Popen([self.binary, "--ms2130-hid", self.device], text=True,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+            def send(cmd, timeout=300):
+                proc.stdin.write(f"{timeout} {cmd.hex()}\n")
+                proc.stdin.flush()
+                line = proc.stdout.readline().strip()
+                if not line.startswith("OK "):
+                    raise StickError(line[4:] if line.startswith("ERR ") else "EDID transfer interrupted")
+                return bytes.fromhex(line[3:])
+
+            timer = threading.Timer(45, proc.kill)
+            timer.start()
+            try:
+                for o in range(0, 256, 5):
+                    send(bytes([OP_EDID, 1, o]) + e[o:o + 5])
+                for o in range(0, 256, 5):
+                    cmd = bytes([OP_EDID, 4, o])
+                    if not send(cmd).startswith(cmd + e[o:o + 5]):
+                        raise StickError("EDID upload verify failed (staging buffer differs)")
+                self._check_apply(send(bytes([OP_EDID, 3, 2 if save else 0]), SAVE_TIMEOUT_MS))
+            finally:
+                timer.cancel()
 
     def edid_default(self, clear_saved):
-        self._edid_apply_op(0x01 | (0x02 if clear_saved else 0))
+        flags = 0x01 | (0x02 if clear_saved else 0)
+        self._check_apply(self.xfer([(bytes([OP_EDID, 3, flags]), SAVE_TIMEOUT_MS)])[0])
 
-    def _edid_apply_op(self, flags):
-        r = self.xfer([(bytes([OP_EDID, 3, flags]), SAVE_TIMEOUT_MS)])[0]
+    @staticmethod
+    def _check_apply(r):
         errs = {1: "no flash store", 2: "flash write/verify failed", 4: "not a valid EDID (bad header or > 1 extension)"}
         if r[0] != OP_EDID or r[1] != 3:
             raise StickError("bad EDID apply answer")

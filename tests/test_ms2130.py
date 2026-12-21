@@ -6,6 +6,7 @@ import random
 import subprocess
 import sys
 import unittest
+from unittest.mock import MagicMock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -90,6 +91,26 @@ class LauncherTests(unittest.TestCase):
         self.assertTrue(p.stdout.startswith("ERR "), p.stdout)
         with self.assertRaises(S.StickError):
             S.Stick(BIN, "/dev/llmon-missing-device").status()
+
+    def test_edid_upload_holds_one_session_until_verified(self):
+        edid = bytes(range(256))
+        for corrupt in (False, True):
+            with self.subTest(corrupt=corrupt), patch.object(subprocess, "Popen") as popen:
+                proc = popen.return_value.__enter__.return_value
+                reads = [bytes([0xa3, 4, o]) + edid[o:o + 5] for o in range(0, 256, 5)]
+                if corrupt:
+                    reads[-1] = bytes([0xa3, 4, 255, 0])
+                replies = [bytes([0xa3, 1])] * 52 + reads + [bytes([0xa3, 3, 0])]
+                proc.stdout.readline.side_effect = ["OK " + r.ljust(8, b"\0").hex() for r in replies]
+                stick = S.Stick("viewer", "device")
+                if corrupt:
+                    with self.assertRaisesRegex(S.StickError, "verify failed"):
+                        stick.edid_apply(edid, True)
+                else:
+                    stick.edid_apply(edid, True)
+                popen.assert_called_once()
+                writes = [c.args[0] for c in proc.stdin.write.call_args_list]
+                self.assertEqual([w for w in writes if " a303" in w], [] if corrupt else ["3000 a30302\n"])
 
     def test_status_description(self):
         s = {"proto": 10, "flags": 0x01 | 0x20 | 0x08, "in_w": 1920, "in_h": 1080, "cs": 0, "ticks": 400000,
