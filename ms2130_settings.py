@@ -152,7 +152,7 @@ class Stick:
         # One passthrough process holds the device lock across all three steps.
         # Never queue the apply until every staged byte has been checked.
         with subprocess.Popen([self.binary, "--ms2130-hid", self.device], text=True,
-                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, **NO_WINDOW) as proc:
             def send(cmd, timeout=300):
                 proc.stdin.write(f"{timeout} {cmd.hex()}\n")
                 proc.stdin.flush()
