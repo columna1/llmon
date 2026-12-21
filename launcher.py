@@ -85,6 +85,7 @@ class Launcher:
     def __init__(self, root):
         self.root = root
         self.devices = []
+        self.probe_log = []
         self.process = None
         self.control = None
         self.messages = queue.Queue()
@@ -182,7 +183,9 @@ class Launcher:
                                         errors="replace", timeout=20, **NO_WINDOW)
                 if result.returncode:
                     raise RuntimeError(result.stderr.strip())
-                self.messages.put(("scan", (scan_id, json.loads(result.stdout))))
+                data = json.loads(result.stdout)
+                data["probe_log"] = result.stderr.splitlines()
+                self.messages.put(("scan", (scan_id, data)))
             except Exception as exc:
                 self.messages.put(("scan_error", (scan_id, str(exc))))
 
@@ -223,7 +226,10 @@ class Launcher:
         else:
             self.mode.set("")
             self.start.configure(state="disabled")
-            self.status.set("This device offers no supported YUYV, UYVY, NV12 or MJPEG modes.")
+            why = next((line[len(device["name"]) + 2:] for line in self.probe_log
+                        if line.startswith(device["name"] + ": ") and "cannot open" in line), "")
+            self.status.set(f"Cannot open this device: {why}" if why else
+                            "This device offers no supported YUYV, UYVY, NV12 or MJPEG modes.")
 
     def show_link_warning(self, text):
         self.link_warning.set(text)
@@ -304,8 +310,15 @@ class Launcher:
                     self.messages.put(("audio_error", line.strip()))
                 elif line.startswith("open-ms2130") or line.startswith("MS2130 "):
                     self.messages.put(("tune_info", line.strip()))
-                    sys.stderr.write(line)
-                    sys.stderr.flush()
+                    # pythonw (run.cmd on Windows) has no console: sys.stderr is None there. An
+                    # exception here would end this loop, the viewer would then block once its
+                    # stderr pipe filled, and the launcher would never see it exit.
+                    if sys.stderr is not None:
+                        try:
+                            sys.stderr.write(line)
+                            sys.stderr.flush()
+                        except (OSError, ValueError):
+                            pass
                 tail.append(line.strip())
                 tail = tail[-8:]
             process.stderr.close()
@@ -345,6 +358,7 @@ class Launcher:
                         self.kvm.set(previous_kvm)
                     else:
                         self.kvm.set("Off")
+                    self.probe_log = value.get("probe_log", [])
                     value = value["devices"]
                     self.devices = value
                     self.device["values"] = [device_label(d, value) for d in value]
