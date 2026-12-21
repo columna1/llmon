@@ -140,17 +140,32 @@ static void probe() {
     SDL_QuitSubSystem(SDL_INIT_AUDIO);
 }
 // --control-stdin: the launcher's volume/mute/quit commands, one per line. A reader thread
-// replaces poll() on stdin, which Windows pipes don't support.
+// replaces poll() on stdin, which Windows pipes don't support. It reads the raw fd/handle, not
+// std::cin: a thread blocked inside stdio holds the stdin lock, and exit() waits for that lock
+// while flushing streams, so the viewer would hang on exit until the launcher closed its pipe
+// (which it only does once the viewer has exited).
 struct ControlInput {
     struct Shared { std::mutex m; std::vector<std::string> lines; bool eof=false; };
     std::shared_ptr<Shared> s=std::make_shared<Shared>();
     void start() {
         std::thread([sh=s] {
             std::string line;
-            while(std::getline(std::cin,line)) {
-                if(!line.empty() && line.back()=='\r') line.pop_back();
-                if(line.size()>1024) continue;
-                std::lock_guard<std::mutex> lock(sh->m); sh->lines.push_back(line);
+            char buf[256];
+            for(;;) {
+#ifdef _WIN32
+                DWORD n=0;
+                if(!ReadFile(GetStdHandle(STD_INPUT_HANDLE),buf,sizeof buf,&n,nullptr) || n==0) break;
+#else
+                ssize_t n=read(STDIN_FILENO,buf,sizeof buf);
+                if(n<0 && errno==EINTR) continue;
+                if(n<=0) break;
+#endif
+                for(size_t i=0;i<size_t(n);++i) {
+                    if(buf[i]!='\n') { if(line.size()<=1024) line+=buf[i]; continue; }
+                    if(!line.empty() && line.back()=='\r') line.pop_back();
+                    if(line.size()<=1024) { std::lock_guard<std::mutex> lock(sh->m); sh->lines.push_back(line); }
+                    line.clear();
+                }
             }
             std::lock_guard<std::mutex> lock(sh->m); sh->eof=true;
         }).detach();

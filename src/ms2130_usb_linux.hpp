@@ -102,6 +102,8 @@ struct Hid {
     libusb_context *ctx = nullptr;
     libusb_device_handle *h = nullptr;
     bool claimed = false;
+    // The claim keeps other libusb programs out between our SET_REPORT and GET_REPORT.
+    static constexpr bool shared = false;
     bool is_s = false;
     std::string err = "not an MS2130 stick";
 

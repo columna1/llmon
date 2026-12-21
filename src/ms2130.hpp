@@ -44,12 +44,80 @@ static inline int hid_passthrough(const std::string &) {
 #else
 namespace ms2130 {
 
+// Whether resp is the reply to cmd, for the requests whose reply echoes them: open-ms2130 status
+// 0xA1 / settings 0xA2 (op + page/key), EDID 0xA3 (op + sub, and the offset for 01/02/04), SPI
+// debug 0xDA (op), XDATA read 0xB5 (op + address). Other replies can't be told apart from another
+// program's, so they always count as ours.
+static bool reply_matches(const uint8_t cmd[8], const uint8_t resp[8]) {
+    switch (cmd[0]) {
+        case 0xa1: case 0xa2: return resp[0] == cmd[0] && resp[1] == cmd[1];
+        case 0xa3:
+            return resp[0] == cmd[0] && resp[1] == cmd[1] && (cmd[1] == 0x00 || cmd[1] == 0x03 || resp[2] == cmd[2]);
+        case 0xda: return resp[0] == cmd[0];
+        case 0xb5: return resp[0] == cmd[0] && resp[1] == cmd[1] && resp[2] == cmd[2];
+        default: return true;
+    }
+}
+
+// Requests that change nothing when run twice: reads, and EDID staging (RAM, at a fixed offset).
+// Setting writes (0xA2 with set = 1) and EDID apply (A3 03) can erase and program flash.
+static bool safe_to_resend(const uint8_t cmd[8]) {
+    switch (cmd[0]) {
+        case 0xa1: case 0xda: case 0xb5: return true;
+        case 0xa2: return cmd[2] == 0;
+        case 0xa3: return cmd[1] != 0x03;
+        default: return false;
+    }
+}
+
+// A change ran, but another program took its reply and reading the state back can't confirm it.
+static constexpr int HID_UNKNOWN_RESULT = -0x20000000; // below every transport error code
+static std::string hid_error_text(int r) {
+    if (r == HID_UNKNOWN_RESULT)
+        return "another program used the stick at the same moment: the change was made, but its result is unknown";
+    return Hid::error_text(r);
+}
+
+// One SET_REPORT + GET_REPORT pair. The Windows HID driver lets every program open the interface
+// at once, so another program's SET_REPORT can land between ours and our GET_REPORT, which then
+// returns its reply (Linux: the libusb claim keeps others out, one attempt as before).
+// - Requests that are safe to run twice are sent again, up to 4 times in all.
+// - A change has already run when its reply goes missing (the firmware acts on the SET), so it is
+//   never sent again. Its outcome is read instead: an EDID apply's result, live source and saved
+//   state are on the info page (A3 00); a setting is read back and counts as written if it now
+//   has the requested value. Otherwise: HID_UNKNOWN_RESULT.
+// A reply that still doesn't match goes to the caller, as before. Returns < 0 on an error.
+static int hid_xfer(Hid &hid, const uint8_t cmd[8], uint8_t resp[8], unsigned timeout_ms = 300) {
+    int r = 0;
+    for (int attempt = 0; attempt < (Hid::shared ? 4 : 1); ++attempt) {
+        if ((r = hid.set(cmd, 8, timeout_ms)) < 0) return r;
+        std::memset(resp, 0, 8);
+        if ((r = hid.get(resp, 8, timeout_ms)) < 0) return r;
+        if (reply_matches(cmd, resp)) return r;
+        if (!safe_to_resend(cmd)) break;
+    }
+    if (!Hid::shared || safe_to_resend(cmd)) return r;
+    if (cmd[0] == 0xa3) { // A3 03 apply
+        uint8_t q[8] = { 0xa3, 0x00 }, info[8] = {};
+        if ((r = hid_xfer(hid, q, info)) < 0) return r;
+        if (!reply_matches(q, info)) return r;
+        const uint8_t out[8] = { 0xa3, 0x03, info[5], info[2], info[3] };
+        std::memcpy(resp, out, 8);
+        return r;
+    }
+    // 0xA2 set: read the setting back (0xFE, reset all saved settings, has no value to compare)
+    uint8_t q[8] = { 0xa2, cmd[1], 0, 0 }, now[8] = {};
+    if ((r = hid_xfer(hid, q, now)) < 0) return r;
+    if (!reply_matches(q, now)) return r;
+    if (cmd[1] == 0xfe || now[3] != 1 || now[2] != cmd[3]) return HID_UNKNOWN_RESULT;
+    std::memcpy(resp, now, 8); // result byte 0: the requested value is in place
+    return r;
+}
+
 static int read_reg(Hid &hid, uint16_t addr, uint8_t &val) {
     uint8_t cmd[8] = { 0xb5, static_cast<uint8_t>(addr >> 8), static_cast<uint8_t>(addr & 0xff) };
     uint8_t resp[8] = {};
-    int r = hid.set(cmd, sizeof(cmd));
-    if (r < 0) return r;
-    r = hid.get(resp, sizeof(resp));
+    int r = hid_xfer(hid, cmd, resp);
     if (r < 0) return r;
     val = resp[3];
     return 0;
@@ -82,8 +150,7 @@ static int write_u16le(Hid &hid, uint16_t addr, uint16_t val) {
 static int open_fw_config(Hid &hid, uint8_t key, bool set, uint8_t val) {
     uint8_t cmd[8] = { 0xa2, key, static_cast<uint8_t>(set ? 1 : 0), val };
     uint8_t resp[8] = {};
-    if (hid.set(cmd, sizeof(cmd)) < 0) return -1;
-    if (hid.get(resp, sizeof(resp)) < 0) return -1;
+    if (hid_xfer(hid, cmd, resp) < 0) return -1;
     if (resp[0] != 0xa2 || resp[1] != key || resp[3] != 1) return -1;
     return resp[2];
 }
@@ -122,10 +189,9 @@ static int hid_passthrough(const std::string &capture_path) {
             continue;
         }
         for (n = 0; n * 2 < hex.size(); ++n) cmd[n] = static_cast<uint8_t>(std::stoul(hex.substr(n * 2, 2), nullptr, 16));
-        int r = hid.set(cmd, sizeof(cmd), timeout);
-        if (r >= 0) r = hid.get(resp, sizeof(resp), timeout);
+        int r = hid_xfer(hid, cmd, resp, timeout);
         if (r < 0) {
-            std::cout << "ERR " << Hid::error_text(r) << std::endl;
+            std::cout << "ERR " << hid_error_text(r) << std::endl;
             if (Hid::gone(r)) return 1;
             continue;
         }

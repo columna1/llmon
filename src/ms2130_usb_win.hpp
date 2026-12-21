@@ -147,6 +147,8 @@ static inline int usb_speed_mbps(const std::string &capture_path) {
 // The stick's HID collection (interface 4), opened shared: Windows' HID driver serialises
 // feature requests, so the viewer, the settings window and other tools can all use it at once.
 struct Hid {
+    // Other programs can use the interface between our SET_REPORT and GET_REPORT (see hid_xfer).
+    static constexpr bool shared = true;
     winusb::Handle dev;
     bool is_s = false;
     size_t report_len = 0;
