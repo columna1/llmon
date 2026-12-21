@@ -105,7 +105,7 @@ struct Capture {
             v4l2_capability cap{};
             if(ctl(fd,VIDIOC_QUERYCAP,&cap)==0) card=reinterpret_cast<char*>(cap.card);
             auto ms=modes(fd);
-            if(index<0) index=best_mode(ms, card);
+            if(index<0) index=best_mode(ms, ms2130::is_open_fw(path));
             require(index>=0 && size_t(index)<ms.size(),"No supported capture mode. Use --probe to inspect devices.");
             auto m=ms[index];
             mode=m;

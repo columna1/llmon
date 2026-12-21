@@ -336,7 +336,7 @@ struct Capture {
             if (FAILED(hr)) throw std::runtime_error(mf::hr_text("Cannot open " + path, hr));
             auto native = mf::native_modes(source.p);
             auto ms = mf::plain(native);
-            if (index < 0) index = best_mode(ms, card);
+            if (index < 0) index = best_mode(ms, ms2130::is_open_fw(list.link(i)));
             require(index >= 0 && size_t(index) < ms.size(), "No supported capture mode. Use --probe to inspect devices.");
             mode = ms[index];
 

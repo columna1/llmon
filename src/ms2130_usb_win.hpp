@@ -101,6 +101,10 @@ static inline std::string usb_product(const std::string &capture_path) {
     return win::utf8(winusb::string_property(usb, winusb::key_bus_reported_desc).c_str());
 }
 
+static inline bool is_open_fw(const std::string &capture_path) {
+    return usb_product(capture_path).rfind("open-ms2130", 0) == 0;
+}
+
 // USB link speed of the capture device in Mbps (480 = USB 2.0 High-Speed, 5000+ = USB 3), or -1
 // if unknown. Asks the parent hub about the device's port.
 static inline int usb_speed_mbps(const std::string &capture_path) {
