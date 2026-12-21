@@ -15,22 +15,38 @@ import ms2130_edid as E
 OP_STATUS, OP_CONFIG, OP_EDID = 0xA1, 0xA2, 0xA3
 CFG_SAVED, CFG_RESET = 0x80, 0xFE
 SAVE_TIMEOUT_MS = 3000  # a save may erase a 4 KB flash sector
-# bFrameIndex 1..11 (status protocol >= 9), 12..14 (protocol >= 12: small ambilight sizes)
+# bFrameIndex 1..11 (status protocol >= 9), 12..14 (>= 12: small ambilight sizes), 15 (>= 14)
 UVC_SIZES = [(1920, 1080), (1600, 1200), (1360, 768), (1280, 1024), (1280, 960), (1280, 720),
              (1024, 768), (800, 600), (720, 576), (720, 480), (640, 480),
-             (640, 360), (384, 216), (320, 240)]
+             (640, 360), (384, 216), (320, 240), (2560, 1440)]
 CS_NAMES = ["RGB", "YCbCr 4:2:2", "YCbCr 4:4:4", "YCbCr 4:2:0"]
-EDID_SOURCES = ["built-in", "uploaded (until replug)", "saved custom (loaded at boot)"]
+EDID_SOURCES = ["built-in", "uploaded (until replug)", "saved custom (loaded at boot)", "from the monitor on HDMI OUT"]
 SAVE_ERRORS = {1: "no settings store (flash smaller than 128 KB)", 2: "flash write/verify failed", 3: "unknown field"}
 
-# key, label, (value 1 text, value 0 text), minimum status protocol, live value changeable
+# 3.5 mm output level on the MS2131: 1 dB steps, 0x79 = 0 dB, mute below 0x30
+JACK_LEVELS = {v: f"{v - 0x79:+d} dB" if v != 0x79 else "0 dB" for v in range(0x7F, 0x2F, -1)} | {0: "Mute"}
+
+# key, label, {value: text}, minimum status protocol, live value changeable
 SETTINGS = [
-    (0x01, "FRC buffer mode", ("Low latency (single buffer, can tear)", "Tear-free (double buffer, +1 frame)"), 4, True),
-    (0x02, "Aspect ratio", ("Pillarbox / letterbox", "Stretch to fill"), 5, True),
-    (0x04, "HDMI hot-plug (HPD)", ("Only while streaming (stock-like, lowest idle power)", "Always connected"), 10, True),
-    (0x05, "Inputs too fast for the output", ("Fit: store narrower, slightly softer", "Show the OUT OF RANGE screen"), 11, True),
-    (0x03, "USB link at boot", ("Force USB 2.0 High-Speed (testing)", "USB 3.0 SuperSpeed capable"), 5, False),
+    (0x01, "FRC buffer mode", {1: "Low latency (single buffer, can tear)", 0: "Tear-free (double buffer, +1 frame)"}, 4, True),
+    (0x06, "First-copy search at 1440p", {1: "On: for 30 fps games", 0: "Off: better for 60 fps content"}, 15, True),
+    (0x02, "Aspect ratio", {1: "Pillarbox / letterbox", 0: "Stretch to fill"}, 5, True),
+    (0x04, "HDMI hot-plug (HPD)", {1: "Only while streaming (stock-like, lowest idle power)", 0: "Always connected"}, 10, True),
+    (0x05, "Inputs too fast for the output", {1: "Fit: store narrower, slightly softer", 0: "Show the OUT OF RANGE screen"}, 11, True),
+    (0x07, "HDR of the HDMI OUT monitor", {1: "Offered to the source", 0: "Hidden from the source (as stock)"}, 15, True),
+    (0x08, "3.5 mm output level", JACK_LEVELS, 15, True),
+    (0x03, "USB link at boot", {1: "Force USB 2.0 High-Speed (testing)", 0: "USB 3.0 SuperSpeed capable"}, 5, False),
 ]
+# MS2131 settings and their notes: hidden until the firmware answers for them
+MS2131_NOTES = {
+    0x07: "HDR of the HDMI OUT monitor: lets the source send HDR. The capture isn't tone-mapped, so it looks washed out.",
+    0x08: "3.5 mm output level: only the jack; USB audio and HDMI OUT stay as they are.",
+}
+
+
+def listed(choices, value):
+    """Position in choices of value, or of the next lower one listed (levels below -73 dB are mute)."""
+    return list(choices).index(max((c for c in choices if c <= value), default=0))
 
 
 class StickError(Exception):
@@ -180,7 +196,7 @@ def describe(s):
         rows.append(("Hot-plug (HPD)", ("high" if ef & 0x20 else "low: the source sees no display") + ", " +
                      ("only while streaming" if ef & 0x10 else "always connected")))
     i = max(0, s["frame"] - 1)
-    w, h = UVC_SIZES[i] if s["proto"] >= 9 and i < (14 if s["proto"] >= 12 else 11) else (0, 0)
+    w, h = UVC_SIZES[i] if s["proto"] >= 9 and i < (15 if s["proto"] >= 14 else 14 if s["proto"] >= 12 else 11) else (0, 0)
     fps = 1e7 / s["interval"] if s["interval"] else 0
     screen = "OUT OF RANGE" if s.get("fit_flags", 0) & 2 else "NO SIGNAL"
     state = (f"streaming the {screen} screen" if f & 0x10 else "streaming live") if f & 8 else "idle"
@@ -195,7 +211,7 @@ def describe(s):
     rows.append(("UAC audio", aud))
     if s["proto"] >= 6:
         ef = s["edid_flags"]
-        rows.append(("EDID", EDID_SOURCES[ef & 3] if (ef & 3) < 3 else "?") )
+        rows.append(("EDID", EDID_SOURCES[ef & 3]))
     rows.append(("USB link", "SuperSpeed (5 Gbps)" if f & 0x20 else "High-Speed (480 Mbps): USB 2.0 port, hub or cable"))
     if "git" in s:
         rows.append(("Firmware", f"git {s['git']:08x}, commit #{s['git_count']}"
@@ -208,7 +224,7 @@ class SettingsWindow(tk.Toplevel):
         super().__init__(master)
         self.stick = Stick(binary, device)
         self.title(f"open-ms2130 settings · {device}")
-        self.geometry("960x800")
+        self.geometry("960x880")
         self.minsize(820, 640)
         self.configure(bg="#11151c")
         self.jobs = queue.Queue()
@@ -316,7 +332,7 @@ class SettingsWindow(tk.Toplevel):
                              "replugs and reflashing.")
         if self.proto >= 6:
             ef = s["edid_flags"]
-            self.edid_live.set(f"Stick: {EDID_SOURCES[ef & 3] if (ef & 3) < 3 else '?'} EDID live"
+            self.edid_live.set(f"Stick: {EDID_SOURCES[ef & 3]} EDID live"
                                f"{', custom EDID saved for boot' if ef & 4 else ''}"
                                f"{' · HPD pulse in progress' if ef & 8 else ''}")
 
@@ -328,17 +344,25 @@ class SettingsWindow(tk.Toplevel):
         ttk.Label(f, text="NOW", style="Muted.TLabel").grid(row=0, column=1, sticky="w", padx=10)
         ttk.Label(f, text="BOOT DEFAULT (SAVED IN FLASH)", style="Muted.TLabel").grid(row=0, column=2, sticky="w")
         self.setting_widgets = {}
-        for row, (key, label, (on, off), proto, live_ok) in enumerate(SETTINGS, start=1):
-            ttk.Label(f, text=label).grid(row=row, column=0, sticky="w", pady=8)
-            live = ttk.Combobox(f, state="disabled", width=36, values=[on, off])
+        self.hidden_rows = {}
+        for row, (key, label, choices, proto, live_ok) in enumerate(SETTINGS, start=1):
+            name = ttk.Label(f, text=label)
+            name.grid(row=row, column=0, sticky="w", pady=8)
+            live = ttk.Combobox(f, state="disabled", width=36, values=list(choices.values()))
             live.grid(row=row, column=1, sticky="w", padx=10)
-            saved = ttk.Combobox(f, state="disabled", width=36, values=["Not saved (built-in default)", on, off])
+            saved = ttk.Combobox(f, state="disabled", width=36, values=["Not saved (built-in default)", *choices.values()])
             saved.grid(row=row, column=2, sticky="w")
             live.bind("<<ComboboxSelected>>", lambda _e, k=key: self._set_live(k))
             saved.bind("<<ComboboxSelected>>", lambda _e, k=key: self._set_saved(k))
-            self.setting_widgets[key] = (live, saved, proto, live_ok)
+            self.setting_widgets[key] = (live, saved, choices, proto, live_ok)
+            if key in MS2131_NOTES:
+                self.hidden_rows[key] = (name, live, saved)
+                for w in self.hidden_rows[key]:
+                    w.grid_remove()
         notes = ("FRC buffer mode: LLMon switches to low latency while the viewer runs (L toggles) and restores the "
                  "previous mode when it exits.\n"
+                 "First-copy search: less delay for 30 fps games at 2560×1440 with low latency. With 60 fps content it can "
+                 "show a tear near the bottom every few seconds.\n"
                  "HDMI hot-plug: “Only while streaming” makes the source drop the display ~3 s after the last video or "
                  "audio stream stops (idle ~35 mA instead of ~100 mA); each stream start then waits for the source to "
                  "modeset (~1–4 s of NO SIGNAL), and status can't see the input while idle.\n"
@@ -346,32 +370,43 @@ class SettingsWindow(tk.Toplevel):
                  "1080p60) exceeds the stick's SDRAM bandwidth. “Fit” stores it narrower (the Status tab shows the "
                  "width); otherwise the OUT OF RANGE screen shows. Unsupported input sizes always show OUT OF RANGE.\n"
                  "USB link at boot: takes effect at the next replug; for testing the USB 2.0 path on a USB 3 port.")
-        ttk.Label(f, text=notes, style="Muted.TLabel", wraplength=820, justify="left").grid(
-            row=len(SETTINGS) + 1, column=0, columnspan=3, sticky="w", pady=(18, 10))
+        self.setting_notes = tk.StringVar(value=notes)
+        ttk.Label(f, textvariable=self.setting_notes, style="Muted.TLabel", wraplength=820, justify="left").grid(
+            row=len(SETTINGS) + 2, column=0, columnspan=3, sticky="w", pady=(10, 0))
         ttk.Button(f, text="Reset all boot defaults…", command=self._reset_saved).grid(
-            row=len(SETTINGS) + 2, column=0, sticky="w")
+            row=len(SETTINGS) + 1, column=0, sticky="w", pady=(12, 0))
 
     def _show_settings(self, s):
         cfg = s["cfg"]
-        for key, (live, saved, proto, live_ok) in self.setting_widgets.items():
+        for key, (live, saved, choices, proto, live_ok) in self.setting_widgets.items():
             v, sv = cfg.get(key), cfg.get(key | CFG_SAVED)
             ok = s["proto"] >= proto and v is not None
-            if live.focus_get() not in (live, saved):  # don't fight an open dropdown
+            if ok and key in self.hidden_rows:
+                for w in self.hidden_rows.pop(key):
+                    w.grid()
+                self.setting_notes.set(self.setting_notes.get() + "\n" + MS2131_NOTES[key])
+            if not self._has_focus(live, saved):  # don't fight an open dropdown
                 if v is not None:
-                    live.current(0 if v else 1)
+                    live.current(listed(choices, v))
                 if sv is not None:
-                    saved.current(0 if sv == 0xFF else 1 if sv else 2)
+                    saved.current(0 if sv == 0xFF else 1 + listed(choices, sv))
             live.configure(state="readonly" if ok and live_ok else "disabled")
             saved.configure(state="readonly" if ok and sv is not None else "disabled")
 
+    def _has_focus(self, *widgets):
+        """Whether one of the widgets or its open dropdown list has the focus. Tkinter's focus_get()
+        raises KeyError for that list, which would end the refresh loop."""
+        focus = str(self.tk.call("focus"))
+        return any(focus == str(w) or focus.startswith(f"{w}.") for w in widgets)
+
     def _set_live(self, key):
-        live = self.setting_widgets[key][0]
-        val = 1 if live.current() == 0 else 0
+        live, _saved, choices, *_ = self.setting_widgets[key]
+        val = list(choices)[live.current()]
         self.run(lambda: self.stick.config(key, val), lambda _v: self.message.set("Applied."))
 
     def _set_saved(self, key):
-        i = self.setting_widgets[key][1].current()
-        val = 0xFF if i == 0 else 1 if i == 1 else 0
+        _live, saved, choices, *_ = self.setting_widgets[key]
+        val = [0xFF, *choices][saved.current()]
         note = " Replug the stick to apply it." if key == 0x03 else ""
         self.run(lambda: self.stick.config(key | CFG_SAVED, val), lambda _v: self.message.set("Boot default saved." + note))
 
