@@ -104,6 +104,14 @@ class LauncherTests(unittest.TestCase):
         self.assertIn("git 1234abcd", rows["Firmware"])
         self.assertNotIn("Input fit", rows)
 
+    def test_status_1440p_and_monitor_edid(self):
+        s = {"proto": 15, "flags": 0x20 | 0x08, "in_w": 0, "in_h": 0, "cs": 0, "ticks": 0, "clk_raw": 0,
+             "audio_rate": 48000, "mute": 0, "audio_alt": 0, "fmt": 1, "frame": 15, "interval": 333333,
+             "uid_valid": 1, "low_latency": 0, "build_flags": 0, "edid_flags": 0x23, "cfg": {}}
+        rows = dict(S.describe(s))
+        self.assertIn("YUY2 2560×1440 @ 30.00 fps", rows["UVC output"])
+        self.assertEqual(rows["EDID"], "from the monitor on HDMI OUT")
+
     def test_setting_choices(self):
         choices = {key: c for key, _label, c, *_ in S.SETTINGS}
         for key, c in choices.items():

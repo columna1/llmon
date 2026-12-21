@@ -15,12 +15,12 @@ import ms2130_edid as E
 OP_STATUS, OP_CONFIG, OP_EDID = 0xA1, 0xA2, 0xA3
 CFG_SAVED, CFG_RESET = 0x80, 0xFE
 SAVE_TIMEOUT_MS = 3000  # a save may erase a 4 KB flash sector
-# bFrameIndex 1..11 (status protocol >= 9), 12..14 (protocol >= 12: small ambilight sizes)
+# bFrameIndex 1..11 (status protocol >= 9), 12..14 (>= 12: small ambilight sizes), 15 (>= 14)
 UVC_SIZES = [(1920, 1080), (1600, 1200), (1360, 768), (1280, 1024), (1280, 960), (1280, 720),
              (1024, 768), (800, 600), (720, 576), (720, 480), (640, 480),
-             (640, 360), (384, 216), (320, 240)]
+             (640, 360), (384, 216), (320, 240), (2560, 1440)]
 CS_NAMES = ["RGB", "YCbCr 4:2:2", "YCbCr 4:4:4", "YCbCr 4:2:0"]
-EDID_SOURCES = ["built-in", "uploaded (until replug)", "saved custom (loaded at boot)"]
+EDID_SOURCES = ["built-in", "uploaded (until replug)", "saved custom (loaded at boot)", "from the monitor on HDMI OUT"]
 SAVE_ERRORS = {1: "no settings store (flash smaller than 128 KB)", 2: "flash write/verify failed", 3: "unknown field"}
 
 # 3.5 mm output level on the MS2131: 1 dB steps, 0x79 = 0 dB, mute below 0x30
@@ -196,7 +196,7 @@ def describe(s):
         rows.append(("Hot-plug (HPD)", ("high" if ef & 0x20 else "low: the source sees no display") + ", " +
                      ("only while streaming" if ef & 0x10 else "always connected")))
     i = max(0, s["frame"] - 1)
-    w, h = UVC_SIZES[i] if s["proto"] >= 9 and i < (14 if s["proto"] >= 12 else 11) else (0, 0)
+    w, h = UVC_SIZES[i] if s["proto"] >= 9 and i < (15 if s["proto"] >= 14 else 14 if s["proto"] >= 12 else 11) else (0, 0)
     fps = 1e7 / s["interval"] if s["interval"] else 0
     screen = "OUT OF RANGE" if s.get("fit_flags", 0) & 2 else "NO SIGNAL"
     state = (f"streaming the {screen} screen" if f & 0x10 else "streaming live") if f & 8 else "idle"
@@ -211,7 +211,7 @@ def describe(s):
     rows.append(("UAC audio", aud))
     if s["proto"] >= 6:
         ef = s["edid_flags"]
-        rows.append(("EDID", EDID_SOURCES[ef & 3] if (ef & 3) < 3 else "?") )
+        rows.append(("EDID", EDID_SOURCES[ef & 3]))
     rows.append(("USB link", "SuperSpeed (5 Gbps)" if f & 0x20 else "High-Speed (480 Mbps): USB 2.0 port, hub or cable"))
     if "git" in s:
         rows.append(("Firmware", f"git {s['git']:08x}, commit #{s['git_count']}"
@@ -332,7 +332,7 @@ class SettingsWindow(tk.Toplevel):
                              "replugs and reflashing.")
         if self.proto >= 6:
             ef = s["edid_flags"]
-            self.edid_live.set(f"Stick: {EDID_SOURCES[ef & 3] if (ef & 3) < 3 else '?'} EDID live"
+            self.edid_live.set(f"Stick: {EDID_SOURCES[ef & 3]} EDID live"
                                f"{', custom EDID saved for boot' if ef & 4 else ''}"
                                f"{' · HPD pulse in progress' if ef & 8 else ''}")
 
