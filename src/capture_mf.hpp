@@ -286,7 +286,7 @@ struct Capture {
     mf::Com<IMFSourceReader> reader;
     mf::ReaderCallback *cb = nullptr;
     PixFormat fmt{};
-    std::string card;
+    std::string card, device_path;
     Mode mode{};
     double fps = 0;
     ~Capture() { stop(); }
@@ -330,13 +330,14 @@ struct Capture {
             if (i == list.count) for (i = 0; i < list.count; ++i) if (list.name(i) == path) break;
             require(i < list.count, "Cannot open " + path + ": no such video capture device");
             card = list.name(i);
+            device_path = list.link(i);
             activate.p = list.items[i];
             activate->AddRef();
             HRESULT hr = activate->ActivateObject(IID_PPV_ARGS(source.put()));
             if (FAILED(hr)) throw std::runtime_error(mf::hr_text("Cannot open " + path, hr));
             auto native = mf::native_modes(source.p);
             auto ms = mf::plain(native);
-            if (index < 0) index = best_mode(ms, ms2130::is_open_fw(list.link(i)));
+            if (index < 0) index = best_mode(ms, ms2130::is_open_fw(device_path));
             require(index >= 0 && size_t(index) < ms.size(), "No supported capture mode. Use --probe to inspect devices.");
             mode = ms[index];
 

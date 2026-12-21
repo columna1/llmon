@@ -368,6 +368,10 @@ int main(int argc,char **argv) {
                 require(it!=ds.end(),"No supported capture formats on accessible devices."); path=it->path;
             }
             cap.start(path,index);
+#ifdef _WIN32
+            // --device may have been a friendly name. USB/HID and reconnect need the link.
+            path=cap.device_path;
+#endif
             card_name=cap.card;
             target_mode=cap.mode;
         }
