@@ -217,7 +217,8 @@ struct OpenFwHid {
     explicit OpenFwHid(const std::string &v4l2_path) {
         UsbId id = find_usb_for_v4l2(v4l2_path);
         bool is_s = false;
-        if (!id.valid || !is_supported_ms213x(id.vid, id.pid, is_s) || is_s) return;
+        // Not by product ID: open-ms2130 runs on the MS2130S (345f:2132) too, with the same requests
+        if (!id.valid || !is_supported_ms213x(id.vid, id.pid, is_s) || !is_open_fw(v4l2_path)) return;
         if (libusb_init(&ctx) < 0) { ctx = nullptr; return; }
         libusb_device **list = nullptr;
         ssize_t cnt = libusb_get_device_list(ctx, &list);
@@ -257,7 +258,7 @@ static int set_low_latency(const std::string &v4l2_path, int on, std::string *wh
     OpenFwHid hid(v4l2_path);
     if (!hid.claimed) { if (why) *why = hid.err; return -1; }
     int v = open_fw_config(hid.h, 1, on >= 0, static_cast<uint8_t>(on > 0));
-    if (v < 0 && why) *why = "firmware lacks the settings op (status protocol < 4)";
+    if (v < 0 && why) *why = "the firmware has no such setting on this card";
     return v;
 }
 

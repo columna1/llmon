@@ -21,6 +21,7 @@ UVC_SIZES = [(1920, 1080), (1600, 1200), (1360, 768), (1280, 1024), (1280, 960),
              (640, 360), (384, 216), (320, 240), (2560, 1440)]
 CS_NAMES = ["RGB", "YCbCr 4:2:2", "YCbCr 4:4:4", "YCbCr 4:2:0"]
 EDID_SOURCES = ["built-in", "uploaded (until replug)", "saved custom (loaded at boot)", "from the monitor on HDMI OUT"]
+NOT_AVAILABLE = "Not available on this card"
 SAVE_ERRORS = {1: "no settings store (flash smaller than 128 KB)", 2: "flash write/verify failed", 3: "unknown field"}
 
 # 3.5 mm output level on the MS2131: 1 dB steps, 0x79 = 0 dB, mute below 0x30
@@ -412,8 +413,12 @@ class SettingsWindow(tk.Toplevel):
             if not self._has_focus(live, saved):  # don't fight an open dropdown
                 if v is not None:
                     live.current(listed(choices, v))
+                else:  # the MS2130S lacks some of them; an empty menu looks broken
+                    live.set(NOT_AVAILABLE)
                 if sv is not None:
                     saved.current(0 if sv == 0xFF else 1 + listed(choices, sv))
+                else:
+                    saved.set(NOT_AVAILABLE)
             live.configure(state="readonly" if ok and live_ok else "disabled")
             saved.configure(state="readonly" if ok and sv is not None else "disabled")
 

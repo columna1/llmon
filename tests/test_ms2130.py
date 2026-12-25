@@ -155,6 +155,20 @@ class LauncherTests(unittest.TestCase):
         other.current.assert_called_once_with(1)
         window.after.assert_called_once_with(100, window._poll)
 
+    def test_unknown_settings_say_so(self):
+        """The firmware of a card without a setting answers "unknown": no empty menus."""
+        window = object.__new__(S.SettingsWindow)
+        window.tk = MagicMock()
+        window.tk.call.return_value = "."
+        live, saved = MagicMock(), MagicMock()
+        window.setting_widgets = {1: (live, saved, {1: "On", 0: "Off"}, 4, True)}
+        window.hidden_rows = {}
+        window._show_settings({"proto": 17, "cfg": {1: None, 1 | S.CFG_SAVED: None}})
+        for w in (live, saved):
+            w.set.assert_called_once_with(S.NOT_AVAILABLE)
+            w.current.assert_not_called()
+            w.configure.assert_called_once_with(state="disabled")
+
     def test_setting_choices(self):
         choices = {key: c for key, _label, c, *_ in S.SETTINGS}
         for key, c in choices.items():
