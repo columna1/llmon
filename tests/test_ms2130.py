@@ -5,6 +5,7 @@ from pathlib import Path
 import random
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -194,6 +195,14 @@ class LauncherTests(unittest.TestCase):
         rows = dict(S.describe(s))
         self.assertIn("stored 1654 px wide", rows["Input fit"])
         self.assertIn("streaming live", rows["UVC output"])
+
+    def test_viewer_keeps_extreme(self):
+        with tempfile.TemporaryDirectory() as temp:
+            binary = Path(temp) / "frc-test"
+            subprocess.run(["c++", "-std=c++17", "-O1", "-Wall", "-Wextra", str(ROOT / "tests/ms2130_frc.cpp"), "-o", str(binary)],
+                           check=True, timeout=60)
+            p = subprocess.run([str(binary)], capture_output=True, text=True, timeout=15)
+            self.assertEqual(p.returncode, 0, p.stderr)
 
 
 if __name__ == "__main__":

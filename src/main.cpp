@@ -508,7 +508,8 @@ int main(int argc,char **argv) {
         double start=now_ms(),last_stats=start,last_frame=start,last_demo=0,age=0,work=0,next_reconnect=0;
         unsigned count=0,total=0,dropped=0,bad=0; bool age_valid=false,waiting=false,reconnecting=false,ms2130_tuned=false;
         int frc_restore=-1; // open-ms2130 FRC mode to put back on exit (-1 = nothing changed)
-        int frc_mode=-1;    // open-ms2130 FRC mode shown in the title (1 low-latency, 0 tear-free, -1 unknown)
+        int frc_mode=-1;    // open-ms2130 FRC mode shown in the title (2 extreme, 1 low-latency, 0 tear-free, -1 unknown)
+        int frc_fast=1;     // what L goes back to from tear-free: 2 if the stick was in extreme
         int usb_mbps=-1;    // capture link speed, checked once per (re)connect; < 5000 = USB 2.0
         std::vector<uint8_t> pattern(640*360*2);
         auto begin_reconnect = [&](const std::string &reason) {
@@ -599,10 +600,11 @@ int main(int argc,char **argv) {
                     if(k==SDLK_l && !demo && !reconnecting) {
                         std::string why;
                         int cur=ms2130::set_low_latency(path,-1,&why);
-                        int now=cur>=0 ? ms2130::set_low_latency(path,cur ? 0 : 1,&why) : -1;
+                        if(cur>0) frc_fast=cur;
+                        int now=cur>=0 ? ms2130::set_low_latency(path,ms2130::frc_toggle(cur,frc_fast),&why) : -1;
                         if(now>=0) frc_mode=now;
                         if(now<0) std::cerr << "open-ms2130: FRC mode toggle unavailable: " << why << '\n';
-                        else std::cerr << "open-ms2130: " << (now ? "low-latency single-buffer (can tear)" : "tear-free double-buffer (+1 frame)") << '\n';
+                        else std::cerr << "open-ms2130: " << (now==2 ? "extreme: low-latency single-buffer (can tear), every latency option on" : now ? "low-latency single-buffer (can tear)" : "tear-free double-buffer (+1 frame)") << '\n';
                     }
                     if(k==SDLK_p && !demo && !reconnecting && cap.fd>=0) {
                         v4l2_control ctrl{};
@@ -712,6 +714,7 @@ int main(int argc,char **argv) {
                     ms2130::tune_for_v4l2(path,&prev,&frc_mode);
                     // After a reconnect the stick has rebooted to its default; keep the first-seen mode.
                     if(prev>=0 && frc_restore<0) frc_restore=prev;
+                    if(frc_mode>0) frc_fast=frc_mode;
                 }
             }
             double t=now_ms();
@@ -724,7 +727,7 @@ int main(int argc,char **argv) {
                 s << "LLMon" << (demo ? " DEMO" : "") << " | " << view.tw << 'x' << view.th << " | " << std::fixed << std::setprecision(1) << count*1000./(t-last_stats) << " fps | ";
                 if(age_valid) s << "capture age " << age+work << " ms | ";
                 s << "app " << work << " ms | skipped " << dropped << " | bad " << bad << " | VSync " << (view.vsync ? "on" : "off");
-                if(frc_mode>=0) s << " | " << (frc_mode ? "LOW LATENCY" : "TEAR-FREE");
+                if(frc_mode>=0) s << " | " << (frc_mode==2 ? "EXTREME" : frc_mode ? "LOW LATENCY" : "TEAR-FREE");
                 if(usb_mbps>0 && usb_mbps<5000) s << " | USB 2.0 LINK (use a USB 3 port)";
                 s << " | " << audio.status();
                 if(kvm) s << (kvm_grabbed ? " | KVM GRABBED (Right Ctrl)" : " | KVM ready (Right Ctrl)");
@@ -734,7 +737,7 @@ int main(int argc,char **argv) {
             }
         }
         if(frc_restore>=0 && !reconnecting && ms2130::set_low_latency(path,frc_restore)==frc_restore)
-            std::cerr << "open-ms2130: restored " << (frc_restore ? "low-latency" : "tear-free") << " FRC mode\n";
+            std::cerr << "open-ms2130: restored " << ms2130::frc_name(frc_restore) << " FRC mode\n";
         std::cerr << "Presented " << total << " frames; skipped " << dropped << "; bad " << bad << '\n';
         return 0;
     } catch(const std::exception &e) { std::cerr << "LLMon: " << e.what() << '\n'; return 1; }

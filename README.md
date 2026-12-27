@@ -72,7 +72,7 @@ Mode indices come from `--probe` and can change if the device's capabilities cha
 | `Up` / `Down`, `+` / `−`, mouse wheel | Playback volume ±5% |
 | `M` | Toggle mute |
 | `P` | open-ms2130: pillarbox ↔ stretch |
-| `L` | open-ms2130: switch the stick's FRC between low-latency single buffer (the default while LLMon runs) and tear-free double buffer (+1 frame). LLMon restores the previous mode when it exits. The title bar shows `LOW LATENCY` or `TEAR-FREE`. |
+| `L` | open-ms2130: switch the stick's FRC between low-latency single buffer (the default while LLMon runs) and tear-free double buffer (+1 frame). LLMon restores the previous mode when it exits. A stick set to extreme stays in it, and `L` switches between extreme and tear-free. The title bar shows `LOW LATENCY`, `EXTREME` or `TEAR-FREE`. |
 | `Right Ctrl` or `Ctrl+Alt+G` | Grab / release keyboard and mouse for KVM |
 | `Q` or `Esc` | Close the viewer |
 
@@ -113,7 +113,7 @@ If the selected card runs the [open-ms2130](https://github.com/columna1/open-ms2
 
 The window talks to the stick through `llmon --ms2130-hid /dev/videoN`, which passes 8-byte HID requests and responses over stdin/stdout. It uses the same libusb access as the viewer. It holds the HID interface only for each short batch of requests, so the viewer, `open-ms2130-ctl` and `ms2130_reg` keep working alongside it.
 
-While it runs, the viewer switches an open-ms2130 stick to low-latency FRC and restores the previous mode when it exits. `--no-ms2130-tune` turns this off.
+While it runs, the viewer switches an open-ms2130 stick from tear-free to low-latency FRC and restores the previous mode when it exits. `--no-ms2130-tune` turns this off.
 
 ## KVM input passthrough
 
