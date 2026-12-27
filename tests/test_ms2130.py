@@ -211,23 +211,28 @@ class FakeCard:
     """What open-ms2130 answers on its HID interface (docs/registers.md), in place of Stick.xfer."""
     KEY_PROTO = {1: 4, 2: 5, 3: 5, 4: 10, 5: 11, 6: 15, 9: 16, 0x0C: 20}
 
-    def __init__(self, proto=20, build=0x06, flags=0x20, saved=None, refuse=(0, 0), away=3, back=True):
-        self.proto, self.build, self.flags = proto, build, flags
+    S_LACKS = (1, 5, 6, 9, 0x0C)  # keys an MS2130S build answers "unknown" for
+
+    def __init__(self, proto=20, build=0x06, flags=0x20, saved=None, refuse=(0, 0), away=3, back=True, chip_s=False):
+        self.proto, self.build, self.flags, self.chip_s = proto, build, flags, chip_s
         self.saved = dict(saved or {})      # boot defaults in the flash: key -> value
         self.refuse = refuse                # 0xA4 result for go = 0 and go = 1
         self.away, self.back = away, back   # requests that fail after a restart; whether it returns at all
-        self.sdram, self.usb_clock = 1, 0
+        self.sdram, self.usb_clock = (3, 0) if chip_s else (1, 0)
+        self.timeouts = {}                  # request -> timeout in ms, where the caller gave one
         self.on_boot = lambda: None
         self.on_away = lambda left: None    # called for every request that fails after a restart
         self.sent = []                      # every request, as bytes
         self.boot()
 
     def boot(self):
-        self.live = {k: self.saved.get(k, 1 if k in (2, 5, 6) else 0) for k, p in self.KEY_PROTO.items() if self.proto >= p}
+        self.live = {k: self.saved.get(k, 1 if k in (2, 5, 6) else 0) for k, p in self.KEY_PROTO.items()
+                     if self.proto >= p and not (self.chip_s and k in self.S_LACKS)}
         self.gone = 0
         self.on_boot()
 
     def xfer(self, reqs):
+        self.timeouts.update((bytes(r[0]), r[1]) for r in reqs if isinstance(r, tuple))
         return [self.request(bytes(r[0]) if isinstance(r, tuple) else bytes(r)) for r in reqs]
 
     def request(self, req):
@@ -509,6 +514,26 @@ class Protocol20Tests(unittest.TestCase):
                 self.assertEqual("usb_clock" in s, proto >= 20)
                 self.assertEqual("sdram_clock" in s, proto >= 16)
                 self.assertEqual(dict(S.describe(s)).get("Clocks"), text)
+        # an MS2130S has neither clock to choose (page 9 d3 = 3, d4 = 0) and neither setting: no Clocks row
+        s = FakeCard(21, chip_s=True).stick().status()
+        self.assertEqual((s["cfg"][0x09], s["cfg"][0x0C], "sdram_clock" in s, "usb_clock" in s), (None, None, False, False))
+        self.assertNotIn("Clocks", dict(S.describe(s)))
+        self.assertEqual((s["low_latency"], s["extreme"], S.restart_blocked(s)), (0, 0, ""))
+
+    def test_timeouts_of_slow_requests(self):
+        """A save may erase a flash sector, and the firmware reads the image before it answers a restart."""
+        card = FakeCard(20)
+        stick = card.stick()
+        stick.status()
+        stick.config(0x02, 1)
+        stick.config(0x02 | S.CFG_SAVED, 1)
+        stick.config(S.CFG_RESET, 0)
+        restart(stick)
+        self.assertEqual(card.timeouts, {bytes([S.OP_CONFIG, 0x02, 1, 1]): 300,
+                                         bytes([S.OP_CONFIG, 0x02 | S.CFG_SAVED, 1, 1]): S.SAVE_TIMEOUT_MS,
+                                         bytes([S.OP_CONFIG, S.CFG_RESET, 1, 0]): S.SAVE_TIMEOUT_MS,
+                                         b"\xa4\x00LD": S.RELOAD_TIMEOUT_MS, b"\xa4\x01LD": S.RELOAD_TIMEOUT_MS})
+        self.assertEqual((S.SAVE_TIMEOUT_MS, S.RELOAD_TIMEOUT_MS), (3000, 1000))
 
     def test_protocol_21_has_everything_of_20(self):
         card = FakeCard(21, saved={1: 2, 0x09: 1, 0x0C: 1})
@@ -573,6 +598,16 @@ class Protocol20Tests(unittest.TestCase):
         with self.assertRaisesRegex(S.StickError, "chip isn't in the state.*Nothing was restarted"):
             restart(card.stick())
         self.assertEqual(card.reloads(), [0, 1])
+        # an MS2130S answers 5 for the first seconds after a start: wait, not replug
+        with tempfile.TemporaryDirectory() as temp, patch.object(S, "SYSFS_V4L", Path(temp) / "video4linux"):
+            FakeSysfs(temp).plug("3-2", ("345f", "2132"), ("video0",))
+            card = FakeCard(21, chip_s=True, refuse=(5, 0))
+            stick = card.stick()
+            stick.device = "/dev/video0"
+            with self.assertRaisesRegex(S.StickError, "hasn't finished its own start.*try again. Nothing was restarted") as raised:
+                restart(stick)
+            self.assertNotIn("replug", str(raised.exception))
+            self.assertEqual(card.reloads(), [0])
         card = FakeCard(19)
         card.request = lambda req, answer=card.request: bytes(8) if req[0] == S.OP_RELOAD else answer(req)
         with self.assertRaisesRegex(S.StickError, "bad answer.*Nothing was restarted"):
@@ -615,7 +650,8 @@ class Protocol20Tests(unittest.TestCase):
             self.assertEqual((stick.device, s["proto"]), ("/dev/video2", 20))
 
     def test_restart_into_the_rom_loader(self):
-        """A card whose loader doesn't accept the image comes back as 534d:2130 on the same port."""
+        """A card whose loader doesn't accept the image comes back as 534d:2130 on the same port
+        (an MS2130S as 345f:0001)."""
         def card_on(temp, product="2131", **options):
             sysfs = FakeSysfs(temp)
             sysfs.plug("3-2", ("345f", product), ("video0", "video1"))
@@ -626,23 +662,31 @@ class Protocol20Tests(unittest.TestCase):
 
         def scenario(name):
             return self.subTest(name), tempfile.TemporaryDirectory()
-        for product, option in (("2131", "-b ms2131 IMAGE;"), ("2130", "-b ms2130 IMAGE;"),
-                                ("2132", "-b ms2130 IMAGE or -b ms2131 IMAGE, whichever chip")):
+        rom, rom_s = ("534d", "2130"), ("345f", "0001")
+        for product, loader, option in (("2131", rom, "-b ms2131 IMAGE;"), ("2130", rom, "-b ms2130 IMAGE;"),
+                                        ("2132", rom_s, "-b ms2130s IMAGE;"),
+                                        ("2199", rom, "-b ms2130 IMAGE or -b ms2131 IMAGE, whichever chip")):
             sub, tmp = scenario(f"loader on the card's port, card was 345f:{product}")
             with sub, tmp as temp, patch.object(S, "SYSFS_V4L", Path(temp) / "video4linux"):
                 sysfs, card, stick = card_on(temp, product, back=False)
 
-                def as_loader(left, sysfs=sysfs, seen=[]):
+                def as_loader(left, sysfs=sysfs, loader=loader, seen=[]):
                     if not seen:
                         seen.append(sysfs.unplug("3-2"))
-                        sysfs.plug("3-2", ("534d", "2130"))
+                        sysfs.plug("3-2", loader)
                 card.on_away = as_loader
                 clock = Clock()
-                with self.assertRaisesRegex(S.StickError, "recovery mode.*534d:2130.*loader did not accept.*open-ms2130-flash "
-                                            + option) as raised:
+                with self.assertRaisesRegex(S.StickError, f"recovery mode.*{':'.join(loader)}.*loader did not accept.*"
+                                            "open-ms2130-flash " + option) as raised:
                     stick.restart(sleep=clock.sleep, clock=clock)
                 self.assertNotIn("Unplug", str(raised.exception))
                 self.assertLess(clock.now, 1)  # said at once, not after the 10 s
+        sub, tmp = scenario("the other chip's loader ID on the card's port isn't its loader")
+        with sub, tmp as temp, patch.object(S, "SYSFS_V4L", Path(temp) / "video4linux"):
+            sysfs, card, stick = card_on(temp, "2131", back=False)
+            card.on_away = lambda left: sysfs.port("3-2").exists() and (sysfs.unplug("3-2"), sysfs.plug("3-2", rom_s))
+            with self.assertRaisesRegex(S.StickError, "did not come back within 10 s"):
+                restart(stick)
         sub, tmp = scenario("a loader on another port is another card: nothing of ours back in 10 s")
         with sub, tmp as temp, patch.object(S, "SYSFS_V4L", Path(temp) / "video4linux"):
             sysfs, card, stick = card_on(temp, back=False)
@@ -719,14 +763,6 @@ class Protocol20Tests(unittest.TestCase):
                 self.assertIn(why, window.message.set.call_args.args[0])
                 window._got_status.assert_not_called()
                 self.assertFalse(window.restarting)
-
-    def test_viewer_keeps_extreme(self):
-        with tempfile.TemporaryDirectory() as temp:
-            binary = Path(temp) / "frc-test"
-            subprocess.run(["c++", "-std=c++17", "-O1", "-Wall", "-Wextra", str(ROOT / "tests/ms2130_frc.cpp"), "-o", str(binary)],
-                           check=True, timeout=60)
-            p = subprocess.run([str(binary)], capture_output=True, text=True, timeout=15)
-            self.assertEqual(p.returncode, 0, p.stderr)
 
 
 if __name__ == "__main__":

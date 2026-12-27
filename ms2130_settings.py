@@ -28,11 +28,14 @@ RELOAD_REFUSALS = {
        "this feature). Unplug and replug the card to start it",
     5: "the chip isn't in the state for it. Unplug and replug the card instead",
 }
+# An MS2130S answers 5 until it has written its flash header back, up to about 5 s after a start
+RELOAD_NOT_YET_S = "the firmware hasn't finished its own start yet (about 5 s). Wait a few seconds and try again"
 # A restart interrupts a running capture like a replug. False: don't offer it while the card streams video
 RESTART_WHILE_STREAMING = True
 # The chip's ROM loader as a USB device: what a card comes back as when the loader didn't accept the image
 ROM_LOADER = ("534d", "2130")
-BOARDS = {"2130": "ms2130", "2131": "ms2131"}  # USB product ID of the card -> open-ms2130-flash -b
+ROM_LOADER_S = ("345f", "0001")  # that of an MS2130S
+BOARDS = {"2130": "ms2130", "2131": "ms2131", "2132": "ms2130s"}  # USB product ID of the card -> open-ms2130-flash -b
 SYSFS_V4L = pathlib.Path("/sys/class/video4linux")
 # bFrameIndex 1..11 (status protocol >= 9), 12..14 (>= 12: small ambilight sizes), 15 (>= 14)
 UVC_SIZES = [(1920, 1080), (1600, 1200), (1360, 768), (1280, 1024), (1280, 960), (1280, 720),
@@ -215,9 +218,10 @@ class Stick:
         self.proto = s["proto"]
         if pg[8]:
             s.update(hw_live=pg[8][5] & 1)
-        if pg[9] and s["proto"] >= 16:
+        # An MS2130S has neither clock to choose: it answers "unknown" for both settings, and 3 and 0 here
+        if pg[9] and s["proto"] >= 16 and cfg.get(0x09) is not None:
             s.update(sdram_clock=pg[9][3])
-        if pg[9] and s["proto"] >= 20:
+        if pg[9] and s["proto"] >= 20 and cfg.get(0x0C) is not None:
             s.update(usb_clock=pg[9][4])
         if pg[11]:
             s.update(git=le(pg[11], 0, 4), git_count=le(pg[11], 4, 2))
@@ -254,12 +258,15 @@ class Stick:
             raise StickError(why)
         port = usb_port(self.device)
         board = BOARDS.get((usb_id(port) or ("", ""))[1])
+        loader = ROM_LOADER_S if board == "ms2130s" else ROM_LOADER
         for go in (0, 1):
             r = self.xfer([(bytes([OP_RELOAD, go]) + b"LD", RELOAD_TIMEOUT_MS)])[0]
             if r[0] != OP_RELOAD or r[1] != go:
                 raise StickError("bad answer from the firmware. Nothing was restarted")
             if r[2]:
-                raise StickError(RELOAD_REFUSALS.get(r[2], f"the firmware refused (code {r[2]})") + ". Nothing was restarted")
+                why = RELOAD_NOT_YET_S if r[2] == 5 and board == "ms2130s" else RELOAD_REFUSALS.get(
+                    r[2], f"the firmware refused (code {r[2]})")
+                raise StickError(why + ". Nothing was restarted")
         # It leaves once it has answered: silent while the loader reads the flash, then off USB
         end = clock() + RELOAD_LEAVE_S
         while True:
@@ -273,9 +280,9 @@ class Stick:
         end = clock() + RELOAD_BACK_S
         while clock() < end:
             sleep(RELOAD_STEP_S)
-            if usb_id(port) == ROM_LOADER:  # only on the card's own port: a loader elsewhere is another card
+            if usb_id(port) == loader:  # only on the card's own port: a loader elsewhere is another card
                 raise StickError(
-                    "the card came back in recovery mode (USB 534d:2130): the chip's loader did not accept the firmware "
+                    f"the card came back in recovery mode (USB {':'.join(loader)}): the chip's loader did not accept the firmware "
                     "image in the flash. Write the firmware again with open-ms2130-flash " +
                     (f"-b {board} IMAGE" if board else "-b ms2130 IMAGE or -b ms2131 IMAGE, whichever chip the card has "
                      "(the loader can't tell)") + "; no replug is needed for that")
