@@ -298,6 +298,7 @@ class FakeSysfs:
         (device / f"{port}:1.0").mkdir(parents=True)
         (device / "idVendor").write_text(ids[0] + "\n")
         (device / "idProduct").write_text(ids[1] + "\n")
+        (device / "busnum").write_text("3\n")
         for index, name in enumerate(nodes):
             (self.v4l / name).mkdir()
             (self.v4l / name / "device").symlink_to(device / f"{port}:1.0")
@@ -648,6 +649,37 @@ class Protocol20Tests(unittest.TestCase):
             card.on_boot = lambda: sysfs.plug("3-2", ("345f", "2131"), ("video2", "video3"))  # the old numbers were still held
             s, _seconds = restart(stick)
             self.assertEqual((stick.device, s["proto"]), ("/dev/video2", 20))
+
+    def test_restart_keeps_the_usb_controller_awake(self):
+        """The root hub of the card's bus is open from before the request until the card is back."""
+        with tempfile.TemporaryDirectory() as temp, patch.object(S, "SYSFS_V4L", Path(temp) / "video4linux"), \
+                patch.object(S, "USBFS", Path(temp) / "usbfs"):
+            sysfs = FakeSysfs(temp)
+            sysfs.plug("3-2", ("345f", "2131"), ("video0",))
+            hub = Path(temp) / "usbfs" / "003" / "001"
+            hub.parent.mkdir(parents=True)
+            hub.write_bytes(b"")
+            held = lambda: sum(os.path.realpath(f"/proc/self/fd/{fd}") == str(hub.resolve())
+                               for fd in map(int, os.listdir("/proc/self/fd")) if os.path.exists(f"/proc/self/fd/{fd}"))
+            card = FakeCard(20)
+            stick = card.stick()
+            stick.device = "/dev/video0"
+            seen = []
+            card.on_away = lambda left: seen.append(held())
+            card.on_boot = lambda: seen.append(held())
+            self.assertEqual(held(), 0)
+            restart(stick)
+            self.assertTrue(seen and all(n == 1 for n in seen), seen)
+            self.assertEqual(held(), 0)
+            # also closed when the restart fails, and no hub to open is no error
+            card.refuse = (5, 0)
+            with self.assertRaises(S.StickError):
+                restart(stick)
+            self.assertEqual(held(), 0)
+            hub.unlink()
+            card.refuse = (0, 0)
+            restart(stick)
+            self.assertIsNone(S.host_awake(None))
 
     def test_restart_into_the_rom_loader(self):
         """A card whose loader doesn't accept the image comes back as 534d:2130 on the same port

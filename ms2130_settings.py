@@ -3,6 +3,7 @@
 EDID editor. HID traffic goes through `llmon --ms2130-hid` (libusb, the same access path the
 viewer uses), one short batch at a time, so the viewer and open-ms2130-ctl can use the
 interface in between. Protocol: open-ms2130 docs/registers.md (ops 0xA1 / 0xA2 / 0xA3 / 0xA4)."""
+import os
 import pathlib
 import queue
 import subprocess
@@ -37,6 +38,7 @@ ROM_LOADER = ("534d", "2130")
 ROM_LOADER_S = ("345f", "0001")  # that of an MS2130S
 BOARDS = {"2130": "ms2130", "2131": "ms2131", "2132": "ms2130s"}  # USB product ID of the card -> open-ms2130-flash -b
 SYSFS_V4L = pathlib.Path("/sys/class/video4linux")
+USBFS = pathlib.Path("/dev/bus/usb")
 # bFrameIndex 1..11 (status protocol >= 9), 12..14 (>= 12: small ambilight sizes), 15 (>= 14)
 UVC_SIZES = [(1920, 1080), (1600, 1200), (1360, 768), (1280, 1024), (1280, 960), (1280, 720),
              (1024, 768), (800, 600), (720, 576), (720, 480), (640, 480),
@@ -150,6 +152,18 @@ def usb_id(port):
         return None
 
 
+def host_awake(port):
+    """Keep the USB controller of that port awake: an open root hub does that, and anyone may open it to
+    read. Without it a controller that suspends the moment its only device leaves can miss the card's
+    return (seen on a laptop's USB-C port: the card stayed off USB until a replug). Returns the file to
+    close afterwards, or None where there is nothing to open (no port known, or not Linux)."""
+    try:
+        bus = int((port / "busnum").read_text())
+        return os.open(USBFS / f"{bus:03d}" / "001", os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+    except (OSError, TypeError, ValueError):
+        return None
+
+
 def video_node(port, sysfs=None):
     """The capture node (the first of its interface) of the USB device on that port now, or None."""
     if port is None:
@@ -259,6 +273,14 @@ class Stick:
         port = usb_port(self.device)
         board = BOARDS.get((usb_id(port) or ("", ""))[1])
         loader = ROM_LOADER_S if board == "ms2130s" else ROM_LOADER
+        awake = host_awake(port)
+        try:
+            return self._restart(port, board, loader, sleep, clock)
+        finally:
+            if awake is not None:
+                os.close(awake)
+
+    def _restart(self, port, board, loader, sleep, clock):
         for go in (0, 1):
             r = self.xfer([(bytes([OP_RELOAD, go]) + b"LD", RELOAD_TIMEOUT_MS)])[0]
             if r[0] != OP_RELOAD or r[1] != go:
