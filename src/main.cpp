@@ -287,16 +287,18 @@ struct Viewer {
         sws_freeContext(sws); av_packet_free(&packet); av_frame_free(&frame); av_frame_free(&converted); avcodec_free_context(&codec);
         SDL_DestroyTexture(texture); SDL_DestroyRenderer(renderer); SDL_DestroyWindow(window); SDL_Quit();
     }
-    void init(bool full,bool sync) {
+    void init(bool full,bool sync,int vw,int vh) {
         require(SDL_Init(SDL_INIT_VIDEO|SDL_INIT_TIMER)==0,std::string("SDL: ")+SDL_GetError());
         SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY,"0");
         SDL_SetHint(SDL_HINT_RENDER_VSYNC,sync ? "1" : "0");
         SDL_SetHint(SDL_HINT_VIDEO_X11_NET_WM_BYPASS_COMPOSITOR,"1");
-        window=SDL_CreateWindow("LLMon",SDL_WINDOWPOS_CENTERED,SDL_WINDOWPOS_CENTERED,1280,720,SDL_WINDOW_RESIZABLE|SDL_WINDOW_ALLOW_HIGHDPI);
+        if(vw<=0 || vh<=0) { vw=1280; vh=720; }
+        window=SDL_CreateWindow("LLMon",SDL_WINDOWPOS_CENTERED,SDL_WINDOWPOS_CENTERED,vw,vh,SDL_WINDOW_RESIZABLE|SDL_WINDOW_ALLOW_HIGHDPI);
         require(window,std::string("Create window: ")+SDL_GetError());
         renderer=SDL_CreateRenderer(window,-1,SDL_RENDERER_ACCELERATED);
         if(!renderer) renderer=SDL_CreateRenderer(window,-1,SDL_RENDERER_SOFTWARE);
         require(renderer,std::string("Create renderer: ")+SDL_GetError());
+        fit_window(vw,vh);
         SDL_RendererInfo info{};
         if(SDL_GetRendererInfo(renderer,&info)==0) {
             const char *vdrv=SDL_GetCurrentVideoDriver();
@@ -306,6 +308,22 @@ struct Viewer {
         set_vsync(sync);
         if(full) toggle_fullscreen();
         SDL_SetRenderDrawColor(renderer,8,10,14,255); SDL_RenderClear(renderer); SDL_RenderPresent(renderer);
+    }
+    // Size the window so its drawable area is vw x vh pixels (1:1 with the video mode),
+    // scaled down keeping the aspect ratio if that does not fit the display's usable area.
+    void fit_window(int vw,int vh) {
+        int ww=0,wh=0,dw=0,dh=0; SDL_GetWindowSize(window,&ww,&wh);
+        if(SDL_GetRendererOutputSize(renderer,&dw,&dh)!=0 || ww<=0 || wh<=0 || dw<=0 || dh<=0) return;
+        double tw=double(vw)*ww/dw, th=double(vh)*wh/dh; // window units per video pixel (HiDPI)
+        SDL_Rect usable{};
+        int display=SDL_GetWindowDisplayIndex(window);
+        if(display>=0 && SDL_GetDisplayUsableBounds(display,&usable)==0 && usable.w>0 && usable.h>0) {
+            int top=0,left=0,bottom=0,right=0; SDL_GetWindowBordersSize(window,&top,&left,&bottom,&right);
+            double scale=std::min({1.0,double(usable.w-left-right)/tw,double(usable.h-top-bottom)/th});
+            if(scale>0) { tw*=scale; th*=scale; }
+        }
+        int nw=std::max(1,int(std::lround(tw))), nh=std::max(1,int(std::lround(th)));
+        if(nw!=ww || nh!=wh) { SDL_SetWindowSize(window,nw,nh); SDL_SetWindowPosition(window,SDL_WINDOWPOS_CENTERED,SDL_WINDOWPOS_CENTERED); }
     }
     void set_grab(bool on,bool abs_mode) {
         SDL_SetWindowGrab(window,on ? SDL_TRUE : SDL_FALSE);
@@ -456,7 +474,7 @@ int main(int argc,char **argv) {
             card_name=cap.card;
             target_mode=cap.mode;
         }
-        Viewer view; view.init(full,sync);
+        Viewer view; view.init(full,sync,demo ? 1280 : int(cap.fmt.fmt.pix.width),demo ? 720 : int(cap.fmt.fmt.pix.height));
         std::unique_ptr<KvmBackend> kvm;
         bool kvm_grabbed=false;
         if(!kvm_target.empty()) {

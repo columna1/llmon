@@ -76,7 +76,7 @@ Mode indices come from `--probe` and can change if the device's capabilities cha
 | `Right Ctrl` or `Ctrl+Alt+G` | Grab / release keyboard and mouse for KVM |
 | `Q` or `Esc` | Close the viewer |
 
-The window keeps the video's aspect ratio. The title bar shows:
+The window opens at the video mode's size (one screen pixel per video pixel, scaled down if that does not fit the screen) and keeps the video's aspect ratio. The title bar shows:
 
 ```
 LLMon | 1920x1080 | 60.9 fps | capture age 17.3 ms | app 1.2 ms | skipped 1 | bad 0 | VSync off | LOW LATENCY | audio off
