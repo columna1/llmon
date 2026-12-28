@@ -9,7 +9,7 @@
 int main(int argc, char **argv) {
     try {
         require(argc==2,"Expected JPEG fixture path");
-        Viewer v; v.init(false,false);
+        Viewer v; v.init(false,false,1280,720);
         constexpr int w=64,h=48;
         auto verify = [&]() {
             v.present();
