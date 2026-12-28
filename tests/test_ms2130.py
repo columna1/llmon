@@ -217,11 +217,11 @@ class FakeCard:
         self.proto, self.build, self.flags, self.chip_s = proto, build, flags, chip_s
         self.saved = dict(saved or {})      # boot defaults in the flash: key -> value
         self.refuse = refuse                # 0xA4 result for go = 0 and go = 1
-        self.away, self.back = away, back   # requests that fail after a restart; whether it returns at all
+        self.away, self.back = away, back   # clock ticks off USB after a restart, and whether it returns
         self.sdram, self.usb_clock = (3, 0) if chip_s else (1, 0)
         self.timeouts = {}                  # request -> timeout in ms, where the caller gave one
         self.on_boot = lambda: None
-        self.on_away = lambda left: None    # called for every request that fails after a restart
+        self.on_away = lambda left: None
         self.sent = []                      # every request, as bytes
         self.boot()
 
@@ -235,13 +235,16 @@ class FakeCard:
         self.timeouts.update((bytes(r[0]), r[1]) for r in reqs if isinstance(r, tuple))
         return [self.request(bytes(r[0]) if isinstance(r, tuple) else bytes(r)) for r in reqs]
 
-    def request(self, req):
-        req = req.ljust(8, b"\0")
+    def tick(self):
         if self.gone:
             self.on_away(self.gone)
             self.gone -= self.back
             if self.gone == 0:
                 self.boot()
+
+    def request(self, req):
+        req = req.ljust(8, b"\0")
+        if self.gone:
             raise S.StickError("not an open-ms2130 stick")
         self.sent.append(req)
         op, a, b, c = req[:4]
@@ -271,9 +274,12 @@ class FakeCard:
             return bytes([op, a, result]).ljust(8, b"\0")
         return bytes(8)  # an op the firmware doesn't have
 
-    def stick(self):
-        stick = S.Stick("viewer", "/dev/llmon-fake-card")
+    def stick(self, device=None):
+        stick = S.Stick("viewer", device or "/dev/llmon-fake-card")
         stick.xfer = self.xfer
+        stick.clock = Clock(self)
+        if device is None:  # tests without a sysfs tree
+            stick._usb_instance = lambda: None if self.gone else "1"
         return stick
 
     def reloads(self):
@@ -288,6 +294,7 @@ class FakeSysfs:
     def __init__(self, root):
         self.root, self.v4l = Path(root), Path(root) / "video4linux"
         self.v4l.mkdir()
+        self.devnum = 1
 
     def port(self, name):
         return self.root / "usb3" / name
@@ -299,6 +306,8 @@ class FakeSysfs:
         (device / "idVendor").write_text(ids[0] + "\n")
         (device / "idProduct").write_text(ids[1] + "\n")
         (device / "busnum").write_text("3\n")
+        self.devnum += 1
+        (device / "devnum").write_text(f"{self.devnum}\n")
         for index, name in enumerate(nodes):
             (self.v4l / name).mkdir()
             (self.v4l / name / "device").symlink_to(device / f"{port}:1.0")
@@ -313,18 +322,20 @@ class FakeSysfs:
 
 class Clock:
     """Time that only passes while the code under test sleeps."""
-    def __init__(self):
+    def __init__(self, card):
         self.now = 0.0
+        self.card = card
 
     def sleep(self, seconds):
         self.now += seconds
+        self.card.tick()
 
     def __call__(self):
         return self.now
 
 
 def restart(stick):
-    clock = Clock()
+    clock = stick.clock
     return stick.restart(sleep=clock.sleep, clock=clock), clock.now
 
 
@@ -603,8 +614,7 @@ class Protocol20Tests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp, patch.object(S, "SYSFS_V4L", Path(temp) / "video4linux"):
             FakeSysfs(temp).plug("3-2", ("345f", "2132"), ("video0",))
             card = FakeCard(21, chip_s=True, refuse=(5, 0))
-            stick = card.stick()
-            stick.device = "/dev/video0"
+            stick = card.stick("/dev/video0")
             with self.assertRaisesRegex(S.StickError, "hasn't finished its own start.*try again. Nothing was restarted") as raised:
                 restart(stick)
             self.assertNotIn("replug", str(raised.exception))
@@ -616,10 +626,10 @@ class Protocol20Tests(unittest.TestCase):
 
     def test_restart_that_does_not_happen_or_does_not_return(self):
         card = FakeCard(20, away=0)  # agrees, but keeps answering
-        with self.assertRaisesRegex(S.StickError, "still answers: it did not restart"):
+        with self.assertRaisesRegex(S.StickError, "did not restart"):
             restart(card.stick())
         card = FakeCard(20, back=False)
-        clock = Clock()
+        clock = Clock(card)
         with self.assertRaisesRegex(S.StickError, "did not come back within 10 s. Unplug and replug it"):
             card.stick().restart(sleep=clock.sleep, clock=clock)
         self.assertAlmostEqual(clock.now, 10.1, delta=0.15)
@@ -627,6 +637,80 @@ class Protocol20Tests(unittest.TestCase):
         s, seconds = restart(card.stick())
         self.assertEqual(s["proto"], 20)
         self.assertAlmostEqual(seconds, 6.0, delta=0.15)
+
+    def test_restart_busy_hid_is_not_a_disconnect(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(S, "SYSFS_V4L", Path(temp) / "video4linux"):
+            sysfs = FakeSysfs(temp)
+            sysfs.plug("3-2", ("345f", "2131"), ("video0",))
+            card = FakeCard(away=0)
+            stick = card.stick("/dev/video0")
+
+            def busy_once(reqs):
+                if card.reloads() == [0, 1]:
+                    stick.xfer = card.xfer
+                    raise S.StickError("HID interface busy")
+                return card.xfer(reqs)
+
+            stick.xfer = busy_once
+            with self.assertRaisesRegex(S.StickError, "did not restart"):
+                restart(stick)
+
+    def test_restart_reconnects_between_polls(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(S, "SYSFS_V4L", Path(temp) / "video4linux"):
+            sysfs = FakeSysfs(temp)
+            sysfs.plug("3-2", ("345f", "2131"), ("video0",))
+            card = FakeCard(away=1)
+            stick = card.stick("/dev/video0")
+            card.on_away = lambda left: sysfs.unplug("3-2")
+            card.on_boot = lambda: sysfs.plug("3-2", ("345f", "2131"), ("video0",))
+            status, _seconds = restart(stick)
+            self.assertEqual((status["proto"], stick.device), (20, "/dev/video0"))
+
+    def test_restart_never_uses_a_reassigned_node(self):
+        for returns in (True, False):
+            with self.subTest(returns=returns), tempfile.TemporaryDirectory() as temp, \
+                    patch.object(S, "SYSFS_V4L", Path(temp) / "video4linux"):
+                sysfs = FakeSysfs(temp)
+                ids = ("345f", "2131")
+                sysfs.plug("3-2", ids, ("video0",))
+                card, other = FakeCard(21, back=returns), FakeCard(20)
+                stick = S.Stick("viewer", "/dev/video0")
+                clock = Clock(card)
+
+                def move(left):
+                    if sysfs.port("3-2").exists():
+                        sysfs.unplug("3-2")
+                    elif not sysfs.port("3-1").exists():
+                        sysfs.plug("3-1", ids, ("video0",))
+
+                def send(args, input, **kwargs):
+                    port = S.usb_port(args[-1])
+                    if port is None:
+                        return subprocess.CompletedProcess(args, 1, "ERR device gone\n")
+                    target = card if port == sysfs.port("3-2") else other
+                    replies = target.xfer([bytes.fromhex(line.split()[1]) for line in input.splitlines()])
+                    return subprocess.CompletedProcess(args, 0, "".join(f"OK {r.hex()}\n" for r in replies))
+
+                card.on_away = move
+                card.on_boot = lambda: sysfs.plug("3-2", ids, ("video2",))
+                with patch.object(subprocess, "run", side_effect=send), patch.object(subprocess, "Popen") as popen:
+                    if returns:
+                        status = stick.restart(sleep=clock.sleep, clock=clock)
+                        self.assertEqual((status["proto"], stick.device), (21, "/dev/video2"))
+                        stick.config(1 | S.CFG_SAVED, 1)
+                        self.assertEqual(card.saved[1], 1)
+                    else:
+                        with self.assertRaisesRegex(S.StickError, "did not come back"):
+                            stick.restart(sleep=clock.sleep, clock=clock)
+                        # Background refreshes and queued writes must stay off the other card, too.
+                        with self.assertRaises(S.StickError):
+                            stick.status()
+                        with self.assertRaises(S.StickError):
+                            stick.config(1 | S.CFG_SAVED, 1)
+                        with self.assertRaises(S.StickError):
+                            stick.edid_apply(bytes(256), True)
+                        popen.assert_not_called()
+                    self.assertEqual(other.sent, [])
 
     def test_restart_follows_the_card_to_a_new_video_node(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(S, "SYSFS_V4L", Path(temp) / "video4linux"):
@@ -643,8 +727,7 @@ class Protocol20Tests(unittest.TestCase):
             self.assertEqual(S.video_node(sysfs.port("3-1").resolve()), "/dev/video4")
             self.assertIsNone(S.video_node(None))
             card = FakeCard(20)
-            stick = card.stick()
-            stick.device = "/dev/video0"
+            stick = card.stick("/dev/video0")
             card.on_away = lambda left: left == 3 and sysfs.unplug("3-2")
             card.on_boot = lambda: sysfs.plug("3-2", ("345f", "2131"), ("video2", "video3"))  # the old numbers were still held
             s, _seconds = restart(stick)
@@ -662,11 +745,19 @@ class Protocol20Tests(unittest.TestCase):
             held = lambda: sum(os.path.realpath(f"/proc/self/fd/{fd}") == str(hub.resolve())
                                for fd in map(int, os.listdir("/proc/self/fd")) if os.path.exists(f"/proc/self/fd/{fd}"))
             card = FakeCard(20)
-            stick = card.stick()
-            stick.device = "/dev/video0"
+            stick = card.stick("/dev/video0")
             seen = []
-            card.on_away = lambda left: seen.append(held())
-            card.on_boot = lambda: seen.append(held())
+
+            def leave(left):
+                seen.append(held())
+                if left == 3:
+                    sysfs.unplug("3-2")
+
+            def back():
+                seen.append(held())
+                sysfs.plug("3-2", ("345f", "2131"), ("video0",))
+
+            card.on_away, card.on_boot = leave, back
             self.assertEqual(held(), 0)
             restart(stick)
             self.assertTrue(seen and all(n == 1 for n in seen), seen)
@@ -688,8 +779,7 @@ class Protocol20Tests(unittest.TestCase):
             sysfs = FakeSysfs(temp)
             sysfs.plug("3-2", ("345f", product), ("video0", "video1"))
             card = FakeCard(20, **options)
-            stick = card.stick()
-            stick.device = "/dev/video0"
+            stick = card.stick("/dev/video0")
             return sysfs, card, stick
 
         def scenario(name):
@@ -707,7 +797,7 @@ class Protocol20Tests(unittest.TestCase):
                         seen.append(sysfs.unplug("3-2"))
                         sysfs.plug("3-2", loader)
                 card.on_away = as_loader
-                clock = Clock()
+                clock = Clock(card)
                 with self.assertRaisesRegex(S.StickError, f"recovery mode.*{':'.join(loader)}.*loader did not accept.*"
                                             "open-ms2130-flash " + option) as raised:
                     stick.restart(sleep=clock.sleep, clock=clock)
@@ -724,7 +814,7 @@ class Protocol20Tests(unittest.TestCase):
             sysfs, card, stick = card_on(temp, back=False)
             sysfs.plug("3-1", ("534d", "2130"))
             card.on_away = lambda left: sysfs.port("3-2").exists() and sysfs.unplug("3-2")
-            clock = Clock()
+            clock = Clock(card)
             with self.assertRaisesRegex(S.StickError, "did not come back within 10 s. Unplug and replug it"):
                 stick.restart(sleep=clock.sleep, clock=clock)
             self.assertAlmostEqual(clock.now, 10.1, delta=0.15)
@@ -764,7 +854,7 @@ class Protocol20Tests(unittest.TestCase):
     def test_restart_from_the_window(self):
         def window_for(card):
             stick = card.stick()
-            clock = Clock()
+            clock = Clock(card)
             stick.restart = lambda restart=stick.restart: restart(sleep=clock.sleep, clock=clock)
             window = bare_window(stick, card.proto)
             window._got_status = MagicMock()

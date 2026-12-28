@@ -170,7 +170,7 @@ def video_node(port, sysfs=None):
         return None
     for node in sorted((sysfs or SYSFS_V4L).glob("video*")):
         try:
-            if port in (node / "device").resolve().parents and (node / "index").read_text().strip() == "0":
+            if usb_port(node, sysfs) == port and (node / "index").read_text().strip() == "0":
                 return "/dev/" + node.name
         except OSError:
             pass
@@ -186,13 +186,20 @@ class Stick:
 
     def __init__(self, binary, device):
         self.binary, self.device = str(binary), device
+        self.port = usb_port(device)
         self.proto = None  # status protocol of the firmware, once a status was read
+
+    def _hid_command(self):
+        # A queued write or a refresh can run even after a restart timed out.
+        if self.port is not None and usb_port(self.device) != self.port:
+            raise StickError("the card is no longer at this video node. Refresh the launcher and reopen settings")
+        return [self.binary, "--ms2130-hid", self.device]
 
     def xfer(self, reqs):
         reqs = [(bytes(r), 300) if isinstance(r, (bytes, bytearray, list)) else (bytes(r[0]), r[1]) for r in reqs]
         data = "".join(f"{t} {b.hex()}\n" for b, t in reqs)
         try:
-            p = subprocess.run([self.binary, "--ms2130-hid", self.device], input=data, capture_output=True,
+            p = subprocess.run(self._hid_command(), input=data, capture_output=True,
                                text=True, timeout=10 + sum(t for _, t in reqs) / 1000)
         except subprocess.TimeoutExpired as exc:
             raise StickError("the stick stopped answering") from exc
@@ -263,6 +270,15 @@ class Stick:
         return r[2]
 
     # ---- restart (0xA4, protocol >= 19) ----
+    def _usb_instance(self):
+        """The USB device number on the original port, or None while the card is off the bus."""
+        if self.port is None:
+            return None
+        try:
+            return (self.port / "devnum").read_text().strip()
+        except FileNotFoundError:
+            return None
+
     def restart(self, sleep=time.sleep, clock=time.monotonic):
         """Restart the card through its ROM's flash loader, as a replug does, and return the status
         it comes back with. The firmware first only checks (go = 0), so nothing is started that it
@@ -270,7 +286,7 @@ class Stick:
         why = restart_blocked(self.status())
         if why:
             raise StickError(why)
-        port = usb_port(self.device)
+        port = self.port
         board = BOARDS.get((usb_id(port) or ("", ""))[1])
         loader = ROM_LOADER_S if board == "ms2130s" else ROM_LOADER
         awake = host_awake(port)
@@ -281,6 +297,9 @@ class Stick:
                 os.close(awake)
 
     def _restart(self, port, board, loader, sleep, clock):
+        before = self._usb_instance()
+        if not before:
+            raise StickError("cannot locate the card on USB. Nothing was restarted")
         for go in (0, 1):
             r = self.xfer([(bytes([OP_RELOAD, go]) + b"LD", RELOAD_TIMEOUT_MS)])[0]
             if r[0] != OP_RELOAD or r[1] != go:
@@ -289,16 +308,15 @@ class Stick:
                 why = RELOAD_NOT_YET_S if r[2] == 5 and board == "ms2130s" else RELOAD_REFUSALS.get(
                     r[2], f"the firmware refused (code {r[2]})")
                 raise StickError(why + ". Nothing was restarted")
-        # It leaves once it has answered: silent while the loader reads the flash, then off USB
+        # A busy or silent HID interface doesn't prove a disconnect. A new device number
+        # also catches a card that left and returned between two polls.
         end = clock() + RELOAD_LEAVE_S
         while True:
             sleep(RELOAD_STEP_S)
-            try:
-                self.xfer([bytes([OP_STATUS, 0])])
-            except StickError:
+            if self._usb_instance() != before:
                 break
             if clock() >= end:
-                raise StickError("the card still answers: it did not restart")
+                raise StickError("the card stayed on USB and did not restart")
         end = clock() + RELOAD_BACK_S
         while clock() < end:
             sleep(RELOAD_STEP_S)
@@ -308,7 +326,11 @@ class Stick:
                     "image in the flash. Write the firmware again with open-ms2130-flash " +
                     (f"-b {board} IMAGE" if board else "-b ms2130 IMAGE or -b ms2131 IMAGE, whichever chip the card has "
                      "(the loader can't tell)") + "; no replug is needed for that")
-            self.device = video_node(port) or self.device
+            if port is not None:
+                node = video_node(port)
+                if node is None:
+                    continue  # the old node may already belong to a different card
+                self.device = node
             try:
                 return self.status()
             except StickError:
@@ -339,7 +361,7 @@ class Stick:
             raise StickError("expected a 256-byte EDID")
         # One passthrough process holds the device lock across all three steps.
         # Never queue the apply until every staged byte has been checked.
-        with subprocess.Popen([self.binary, "--ms2130-hid", self.device], text=True,
+        with subprocess.Popen(self._hid_command(), text=True,
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
             def send(cmd, timeout=300):
                 proc.stdin.write(f"{timeout} {cmd.hex()}\n")
