@@ -36,8 +36,11 @@ class Launcher:
         self.updating_audio = False
         self.audio_pending = False
         root.title("LLMon · USB capture viewer & KVM")
-        root.geometry("710x900")
-        root.minsize(650, 880)
+        # No taller than the screen: on a 1366x768 laptop the two buttons at the bottom were off screen
+        height = min(900, root.winfo_screenheight() - 80)
+        short = height < 880
+        root.geometry(f"710x{height}")
+        root.minsize(650, min(880, height))
         root.configure(bg="#11151c")
         style = ttk.Style()
         style.theme_use("clam")
@@ -53,10 +56,15 @@ class Launcher:
         style.configure("TButton", padding=(14, 10), font=("Sans", 11))
         style.configure("Go.TButton", background="#91efbd", foreground="#10251b", font=("Sans", 12, "bold"))
         style.map("Go.TButton", background=[("active", "#b7ffd6")])
-        panel = ttk.Frame(root, padding=28)
+        panel = ttk.Frame(root, padding=(28, 10) if short else 28)
         panel.pack(fill="both", expand=True)
-        ttk.Label(panel, text="LLMon", style="Title.TLabel").pack(anchor="w")
-        ttk.Label(panel, text="A direct line from your capture card to your screen.", style="Muted.TLabel").pack(anchor="w", pady=(3, 24))
+        # Packed first, so that the buttons keep their place when the window is short and the rest is cut instead
+        foot = ttk.Frame(panel)
+        foot.pack(side="bottom", fill="x")
+        if not short:
+            ttk.Label(panel, text="LLMon", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(panel, text="A direct line from your capture card to your screen.", style="Muted.TLabel").pack(
+            anchor="w", pady=(3, 8 if short else 24))
         row = ttk.Frame(panel)
         row.pack(fill="x")
         ttk.Label(row, text="CAPTURE DEVICE", style="Muted.TLabel").pack(side="left")
@@ -100,14 +108,14 @@ class Launcher:
         ttk.Checkbutton(panel, text="Absolute mouse (desktop/VNC mode; leave unchecked for 3D games)", variable=self.kvm_abs).pack(anchor="w")
         ttk.Label(panel, text="Latest frame only  ·  VSync off  ·  Small audio buffer", style="Muted.TLabel").pack(anchor="w", pady=(14, 4))
         ttk.Label(panel, text="F: fullscreen   V: VSync   ↑ / ↓: volume   M: mute   Right Ctrl: KVM grab   Q: quit", style="Muted.TLabel").pack(anchor="w")
-        actions = ttk.Frame(panel)
-        actions.pack(fill="x", pady=(20, 12))
+        actions = ttk.Frame(foot)
+        actions.pack(fill="x", pady=(8, 6) if short else (20, 12))
         self.start = ttk.Button(actions, text="Open live view  →", style="Go.TButton", command=self.launch)
         self.start.pack(side="left")
         self.demo = ttk.Button(actions, text="Try demo", command=lambda: self.launch(True))
         self.demo.pack(side="left", padx=10)
         self.status = tk.StringVar(value="Looking for capture devices…")
-        ttk.Label(panel, textvariable=self.status, style="Muted.TLabel", wraplength=610).pack(anchor="w", fill="x")
+        ttk.Label(foot, textvariable=self.status, style="Muted.TLabel", wraplength=610).pack(anchor="w", fill="x")
         self.scan()
         root.after(100, self.tick)
         root.protocol("WM_DELETE_WINDOW", self.close)
