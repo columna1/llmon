@@ -2,12 +2,13 @@
 """open-ms2130 settings window for the LLMon launcher: live status, firmware settings and an
 EDID editor. HID traffic goes through `llmon --ms2130-hid` (libusb on Linux, the Windows HID
 driver on Windows: the same access path the viewer uses), one short batch at a time, so the viewer and open-ms2130-ctl can use the
-interface in between. Protocol: open-ms2130 docs/registers.md (ops 0xA1 / 0xA2 / 0xA3)."""
+interface in between. Protocol: open-ms2130 docs/registers.md (ops 0xA1 / 0xA2 / 0xA3 / 0xA4)."""
 import os
 import pathlib
 import queue
 import subprocess
 import threading
+import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
@@ -15,36 +16,84 @@ import ms2130_edid as E
 
 NO_WINDOW = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
 MONO_FONT = "Consolas" if os.name == "nt" else "Monospace"
-OP_STATUS, OP_CONFIG, OP_EDID = 0xA1, 0xA2, 0xA3
+OP_STATUS, OP_CONFIG, OP_EDID, OP_RELOAD = 0xA1, 0xA2, 0xA3, 0xA4
 CFG_SAVED, CFG_RESET = 0x80, 0xFE
 SAVE_TIMEOUT_MS = 3000  # a save may erase a 4 KB flash sector
+# Restart through the ROM's flash loader (op 0xA4): status protocol >= 19 and status page 4 d4 bit 2
+PROTO_RELOAD, BUILD_RELOAD = 19, 0x04
+RELOAD_TIMEOUT_MS = 1000  # the firmware reads the image in the flash before it answers
+RELOAD_LEAVE_S, RELOAD_BACK_S, RELOAD_STEP_S = 3, 10, 0.1
+RELOAD_REFUSALS = {
+    1: "this firmware build has no restart. Unplug and replug the card instead",
+    2: "the firmware didn't accept the request",
+    3: "the flash holds no firmware image (no header). Write one with open-ms2130-flash before you unplug the card",
+    4: "the image in the flash can't be started this way (it lacks the hand-over code, like releases before "
+       "this feature). Unplug and replug the card to start it",
+    5: "the chip isn't in the state for it. Unplug and replug the card instead",
+}
+# An MS2130S answers 5 until it has written its flash header back, up to about 5 s after a start
+RELOAD_NOT_YET_S = "the firmware hasn't finished its own start yet (about 5 s). Wait a few seconds and try again"
+# A restart interrupts a running capture like a replug. False: don't offer it while the card streams video
+RESTART_WHILE_STREAMING = True
+# The chip's ROM loader as a USB device: what a card comes back as when the loader didn't accept the image
+ROM_LOADER = ("534d", "2130")
+ROM_LOADER_S = ("345f", "0001")  # that of an MS2130S
+BOARDS = {"2130": "ms2130", "2131": "ms2131", "2132": "ms2130s"}  # USB product ID of the card -> open-ms2130-flash -b
+SYSFS_V4L = pathlib.Path("/sys/class/video4linux")
+USBFS = pathlib.Path("/dev/bus/usb")
 # bFrameIndex 1..11 (status protocol >= 9), 12..14 (>= 12: small ambilight sizes), 15 (>= 14)
 UVC_SIZES = [(1920, 1080), (1600, 1200), (1360, 768), (1280, 1024), (1280, 960), (1280, 720),
              (1024, 768), (800, 600), (720, 576), (720, 480), (640, 480),
              (640, 360), (384, 216), (320, 240), (2560, 1440)]
 CS_NAMES = ["RGB", "YCbCr 4:2:2", "YCbCr 4:4:4", "YCbCr 4:2:0"]
 EDID_SOURCES = ["built-in", "uploaded (until replug)", "saved custom (loaded at boot)", "from the monitor on HDMI OUT"]
+NOT_AVAILABLE = "Not available on this card"
 SAVE_ERRORS = {1: "no settings store (flash smaller than 128 KB)", 2: "flash write/verify failed", 3: "unknown field"}
 
 # 3.5 mm output level on the MS2131: 1 dB steps, 0x79 = 0 dB, mute below 0x30
 JACK_LEVELS = {v: f"{v - 0x79:+d} dB" if v != 0x79 else "0 dB" for v in range(0x7F, 0x2F, -1)}
 JACK_LEVELS[0] = "Mute"
 
+# Status page 9: SDRAM clock (d3 bits 2:0, protocol >= 16; 3 = its PLL didn't lock) and the bus
+# clock of the USB core (d4, protocol >= 20). Protocol 21 added 273 and 309 MHz, the clocks of a
+# 2560x1440 stream at 60 fps in every latency mode; older firmware never reports those values.
+SDRAM_MHZ = {0: 180, 1: 210, 2: 282, 4: 273}
+USB_BUS_MHZ = {0: 250, 1: 320, 2: 309}
+
 # key, label, {value: text}, minimum status protocol, live value changeable
 SETTINGS = [
-    (0x01, "FRC buffer mode", {1: "Low latency (single buffer, can tear)", 0: "Tear-free (double buffer, +1 frame)"}, 4, True),
+    (0x01, "FRC buffer mode", {2: "Extreme (low latency, every latency option on)",
+                               1: "Low latency (single buffer, can tear)", 0: "Tear-free (double buffer, +1 frame)"}, 4, True),
     (0x06, "First-copy search at 1440p", {1: "On: for 30 fps games", 0: "Off: better for 60 fps content"}, 15, True),
     (0x02, "Aspect ratio", {1: "Pillarbox / letterbox", 0: "Stretch to fill"}, 5, True),
     (0x04, "HDMI hot-plug (HPD)", {1: "Only while streaming (stock-like, lowest idle power)", 0: "Always connected"}, 10, True),
     (0x05, "Inputs too fast for the output", {1: "Fit: store narrower, slightly softer", 0: "Show the OUT OF RANGE screen"}, 11, True),
     (0x07, "HDR of the HDMI OUT monitor", {1: "Offered to the source", 0: "Hidden from the source (as stock)"}, 15, True),
     (0x08, "3.5 mm output level", JACK_LEVELS, 15, True),
+    (0x09, "Fast SDRAM clock", {1: "On: 282 MHz for 1440p with low latency", 0: "Off: no 282 MHz"}, 16, True),
+    (0x0C, "Fast USB bus clock", {1: "On: 320 MHz for 1440p YUY2 with low latency", 0: "Off: no 320 MHz"}, 20, True),
     (0x03, "USB link at boot", {1: "Force USB 2.0 High-Speed (testing)", 0: "USB 3.0 SuperSpeed capable"}, 5, False),
 ]
-# MS2131 settings and their notes: hidden until the firmware answers for them
-MS2131_NOTES = {
+# Extreme counts these as on, whatever their own values say
+EXTREME_OVERRIDES = (0x06, 0x09, 0x0C)
+OVERRIDDEN = "overridden: on while extreme is set"
+# Values that came after their setting: (key, value) -> minimum status protocol
+VALUE_PROTO = {(0x01, 2): 20}
+# Settings of the MS2131 or of newer firmware, and their notes: hidden until the firmware answers for them
+OPTIONAL_NOTES = {
     0x07: "HDR of the HDMI OUT monitor: lets the source send HDR. The capture isn't tone-mapped, so it looks washed out.",
     0x08: "3.5 mm output level: only the jack; USB audio and HDMI OUT stay as they are.",
+    0x09: "Fast SDRAM clock: 2560×1440 streams started with low latency run the SDRAM at 282 MHz (an overclock; stock "
+          "180), from the next stream start, if the chip passed the test at boot. The test only runs if the boot "
+          "default was “On” at boot, so save it and restart or replug the card; the Status tab shows the result.",
+    0x0C: "Fast USB bus clock: at 2560×1440 YUY2 with low latency on USB 3, the bus of the stick's USB core runs at "
+          "320 MHz instead of 250 while the stream runs (an overclock; from the next stream start). “Extreme” is low "
+          "latency with the first-copy search and the fast SDRAM and USB clocks on, whatever their own settings say; "
+          "save it as the boot default and restart the card once, because the fast SDRAM clock needs its test at "
+          "boot. If USB fails with either, replug and set them back. Firmware with status protocol 21 also has "
+          "2560×1440 YUY2 at 60 and 50 fps, which raises the clocks by itself while such a stream runs, in every "
+          "latency mode and with these two settings off (SDRAM 273 MHz, tested at the first such stream; USB bus "
+          "309 MHz at 60 fps); the Status tab shows the clocks in use.",
 }
 
 
@@ -53,8 +102,103 @@ def listed(choices, value):
     return list(choices).index(max((c for c in choices if c <= value), default=0))
 
 
+def offered(key, choices, proto):
+    """The choices of a setting that firmware with this status protocol has."""
+    return {v: text for v, text in choices.items() if proto >= VALUE_PROTO.get((key, v), 0)}
+
+
+def needs_proto(key, value):
+    """Minimum status protocol for writing value to a settings key (live or saved), 0 if the key isn't listed."""
+    if key == CFG_RESET:
+        return 0
+    key &= ~CFG_SAVED
+    return max([proto for k, _label, _choices, proto, _live in SETTINGS if k == key] + [VALUE_PROTO.get((key, value), 0)])
+
+
+def restart_blocked(s):
+    """Why the card can't be restarted from here now, or "" if it can."""
+    if s["proto"] < PROTO_RELOAD:
+        return (f"this firmware (status protocol {s['proto']}) can't restart the card, which needs protocol "
+                f"{PROTO_RELOAD}. Unplug and replug it instead")
+    if not s["build_flags"] & BUILD_RELOAD:
+        return RELOAD_REFUSALS[1]
+    if streaming(s) and not RESTART_WHILE_STREAMING:
+        return "the card is streaming video. Close the viewer or other capture program first"
+    return ""
+
+
+def streaming(s):
+    """Whether a capture (LLMon's viewer, OBS, ...) has a video stream open."""
+    return bool(s["flags"] & 0x08)
+
+
+def usb_port(device, sysfs=None):
+    """sysfs directory of the USB device behind /dev/videoN (the one with idVendor), or None. It
+    names the port, so a restart keeps it, but not always the node's number."""
+    link = (sysfs or SYSFS_V4L) / pathlib.Path(device).name / "device"
+    if not link.exists():
+        return None
+    port = link.resolve()
+    for _ in range(4):
+        if (port / "idVendor").exists():
+            return port
+        port = port.parent
+    return None
+
+
+def usb_id(port):
+    """(vendor, product) of the USB device on that port now, as sysfs spells them, or None."""
+    try:
+        return (port / "idVendor").read_text().strip(), (port / "idProduct").read_text().strip()
+    except (OSError, TypeError):  # nothing there now, or no port known
+        return None
+
+
+def host_awake(port):
+    """Keep the USB controller of that port awake: an open root hub does that, and anyone may open it to
+    read. Without it a controller that suspends the moment its only device leaves can miss the card's
+    return (seen on a laptop's USB-C port: the card stayed off USB until a replug). Returns the file to
+    close afterwards, or None where there is nothing to open (no port known, or not Linux)."""
+    try:
+        bus = int((port / "busnum").read_text())
+        return os.open(USBFS / f"{bus:03d}" / "001", os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+    except (OSError, TypeError, ValueError):
+        return None
+
+
+def video_node(port, sysfs=None):
+    """The capture node (the first of its interface) of the USB device on that port now, or None."""
+    if port is None:
+        return None
+    for node in sorted((sysfs or SYSFS_V4L).glob("video*")):
+        try:
+            if usb_port(node, sysfs) == port and (node / "index").read_text().strip() == "0":
+                return "/dev/" + node.name
+        except OSError:
+            pass
+    return None
+
+
 class StickError(Exception):
     pass
+
+
+def windows_usb_instance(device):
+    """Check the selected Media Foundation link without opening HID during a restart."""
+    import ctypes
+
+    # Same device instance ID as node_of_interface() in ms2130_usb_win.hpp.
+    parts = device[4:].split("#", 3)
+    if len(parts) != 4:
+        raise StickError("cannot identify the Windows capture device")
+    instance = "\\".join(parts[:3])
+    node = ctypes.c_ulong()
+    result = ctypes.windll.cfgmgr32.CM_Locate_DevNodeW(ctypes.byref(node), instance, 0)
+    if result in (0x0D, 0x24):  # CR_NO_SUCH_DEVNODE, CR_DEVICE_NOT_THERE
+        return None
+    if result:
+        raise StickError(f"cannot check the Windows capture device (Config Manager error {result:#x})")
+    return instance
 
 
 class Stick:
@@ -62,12 +206,21 @@ class Stick:
 
     def __init__(self, binary, device):
         self.binary, self.device = str(binary), device
+        self.windows_link = str(device).startswith("\\\\?\\")
+        self.port = None if self.windows_link else usb_port(device)
+        self.proto = None  # status protocol of the firmware, once a status was read
+
+    def _hid_command(self):
+        # A queued write or a refresh can run even after a restart timed out.
+        if self.port is not None and usb_port(self.device) != self.port:
+            raise StickError("the card is no longer at this video node. Refresh the launcher and reopen settings")
+        return [self.binary, "--ms2130-hid", self.device]
 
     def xfer(self, reqs):
         reqs = [(bytes(r), 300) if isinstance(r, (bytes, bytearray, list)) else (bytes(r[0]), r[1]) for r in reqs]
         data = "".join(f"{t} {b.hex()}\n" for b, t in reqs)
         try:
-            p = subprocess.run([self.binary, "--ms2130-hid", self.device], input=data, capture_output=True, **NO_WINDOW,
+            p = subprocess.run(self._hid_command(), input=data, capture_output=True, **NO_WINDOW,
                                text=True, timeout=10 + sum(t for _, t in reqs) / 1000)
         except subprocess.TimeoutExpired as exc:
             raise StickError("the stick stopped answering") from exc
@@ -85,7 +238,7 @@ class Stick:
 
     # ---- status (0xA1) and settings (0xA2) ----
     def status(self):
-        pages = [0, 1, 2, 3, 4, 8, 11, 12, 13, 14, 15, 16]
+        pages = [0, 1, 2, 3, 4, 8, 9, 11, 12, 13, 14, 15, 16]
         keys = [k for k, *_ in SETTINGS] + [k | CFG_SAVED for k, *_ in SETTINGS]
         r = self.xfer([bytes([OP_STATUS, p]) for p in pages] + [bytes([OP_CONFIG, k, 0, 0]) for k in keys])
         pg = {}
@@ -102,9 +255,16 @@ class Stick:
              "ticks": le(d1, 0, 4) if d1 else 0, "clk_raw": le(d1, 4, 2) if d1 else 0,
              "audio_rate": le(d2, 0, 4) if d2 else 0, "mute": d2[4] if d2 else 0, "audio_alt": d2[5] if d2 else 0,
              "fmt": d3[0] if d3 else 0, "frame": d3[1] if d3 else 0, "interval": le(d3, 2, 4) if d3 else 0,
-             "uid_valid": d4[2], "low_latency": d4[3], "build_flags": d4[4], "edid_flags": d4[5], "cfg": cfg}
+             "uid_valid": d4[2], "low_latency": d4[3] & 1, "extreme": int(d4[0] >= 20 and d4[3] & 2 != 0),
+             "build_flags": d4[4], "edid_flags": d4[5], "cfg": cfg}
+        self.proto = s["proto"]
         if pg[8]:
             s.update(hw_live=pg[8][5] & 1)
+        # An MS2130S has neither clock to choose: it answers "unknown" for both settings, and 3 and 0 here
+        if pg[9] and s["proto"] >= 16 and cfg.get(0x09) is not None:
+            s.update(sdram_clock=pg[9][3])
+        if pg[9] and s["proto"] >= 20 and cfg.get(0x0C) is not None:
+            s.update(usb_clock=pg[9][4])
         if pg[11]:
             s.update(git=le(pg[11], 0, 4), git_count=le(pg[11], 4, 2))
         if pg[12]:
@@ -121,12 +281,88 @@ class Stick:
         return s
 
     def config(self, key, value):
+        if self.proto is not None and self.proto < needs_proto(key, value):  # never sent to firmware that predates it
+            raise StickError(f"this firmware (status protocol {self.proto}) doesn't have this setting")
         r = self.xfer([(bytes([OP_CONFIG, key, 1, value]), SAVE_TIMEOUT_MS if key & CFG_SAVED or key == CFG_RESET else 300)])[0]
         if r[0] != OP_CONFIG or r[1] != key or r[3] != 1:
             raise StickError("the firmware doesn't support this setting")
         if r[4]:
             raise StickError("saving failed: " + SAVE_ERRORS.get(r[4], "unknown error"))
         return r[2]
+
+    # ---- restart (0xA4, protocol >= 19) ----
+    def _usb_instance(self):
+        """The selected USB device instance, or None while the card is off the bus."""
+        if self.windows_link:
+            return windows_usb_instance(self.device)
+        if self.port is None:
+            return None
+        try:
+            return (self.port / "devnum").read_text().strip()
+        except FileNotFoundError:
+            return None
+
+    def restart(self, sleep=time.sleep, clock=time.monotonic):
+        """Restart the card through its ROM's flash loader, as a replug does, and return the status
+        it comes back with. The firmware first only checks (go = 0), so nothing is started that it
+        would refuse."""
+        why = restart_blocked(self.status())
+        if why:
+            raise StickError(why)
+        port = self.port
+        product = self.device.lower().partition("&pid_")[2][:4] if self.windows_link else (usb_id(port) or ("", ""))[1]
+        board = BOARDS.get(product)
+        loader = ROM_LOADER_S if board == "ms2130s" else ROM_LOADER
+        awake = host_awake(port)
+        try:
+            return self._restart(port, board, loader, sleep, clock)
+        finally:
+            if awake is not None:
+                os.close(awake)
+
+    def _restart(self, port, board, loader, sleep, clock):
+        before = self._usb_instance()
+        if not before:
+            raise StickError("cannot locate the card on USB. Nothing was restarted")
+        for go in (0, 1):
+            r = self.xfer([(bytes([OP_RELOAD, go]) + b"LD", RELOAD_TIMEOUT_MS)])[0]
+            if r[0] != OP_RELOAD or r[1] != go:
+                raise StickError("bad answer from the firmware. Nothing was restarted")
+            if r[2]:
+                why = RELOAD_NOT_YET_S if r[2] == 5 and board == "ms2130s" else RELOAD_REFUSALS.get(
+                    r[2], f"the firmware refused (code {r[2]})")
+                raise StickError(why + ". Nothing was restarted")
+        # A busy or silent HID interface doesn't prove a disconnect. A new device number
+        # also catches a card that left and returned between two polls.
+        end = clock() + RELOAD_LEAVE_S
+        while True:
+            sleep(RELOAD_STEP_S)
+            if self._usb_instance() != before:
+                break
+            if clock() >= end:
+                raise StickError("the card stayed on USB and did not restart")
+        end = clock() + RELOAD_BACK_S
+        while clock() < end:
+            sleep(RELOAD_STEP_S)
+            if usb_id(port) == loader:  # only on the card's own port: a loader elsewhere is another card
+                raise StickError(
+                    f"the card came back in recovery mode (USB {':'.join(loader)}): the chip's loader did not accept the firmware "
+                    "image in the flash. Write the firmware again with open-ms2130-flash " +
+                    (f"-b {board} IMAGE" if board else "-b ms2130 IMAGE or -b ms2131 IMAGE, whichever chip the card has "
+                     "(the loader can't tell)") + "; no replug is needed for that")
+            if port is not None:
+                node = video_node(port)
+                if node is None:
+                    continue  # the old node may already belong to a different card
+                self.device = node
+            elif not self._usb_instance():
+                continue
+            try:
+                return self.status()
+            except StickError:
+                pass
+        raise StickError(f"the card did not come back within {RELOAD_BACK_S} s. Unplug and replug it (if it doesn't "
+                         "start then either, write a firmware image with open-ms2130-flash)")
 
     # ---- EDID (0xA3, protocol >= 6) ----
     def edid_read(self, sub=0x02):
@@ -151,7 +387,7 @@ class Stick:
             raise StickError("expected a 256-byte EDID")
         # One passthrough process holds the device lock across all three steps.
         # Never queue the apply until every staged byte has been checked.
-        with subprocess.Popen([self.binary, "--ms2130-hid", self.device], text=True,
+        with subprocess.Popen(self._hid_command(), text=True,
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, **NO_WINDOW) as proc:
             def send(cmd, timeout=300):
                 proc.stdin.write(f"{timeout} {cmd.hex()}\n")
@@ -185,6 +421,10 @@ class Stick:
             raise StickError("bad EDID apply answer")
         if r[2]:
             raise StickError("EDID apply failed: " + errs.get(r[2], "unknown error"))
+
+
+def clock_text(table, value):
+    return f"{table[value]} MHz" if value in table else f"unknown (value {value})"
 
 
 def describe(s):
@@ -229,7 +469,18 @@ def describe(s):
     state = (f"streaming the {screen} screen" if f & 0x10 else "streaming live") if f & 8 else "idle"
     rows.append(("UVC output", f"{'MJPEG' if s['fmt'] == 2 else 'YUY2'} {w}×{h} @ {fps:.2f} fps, {state}, "
                                f"{'pillarbox' if f & 0x80 else 'stretch'}"))
-    rows.append(("FRC mode", "low latency (single buffer)" if s["low_latency"] else "tear-free (double buffer)"))
+    rows.append(("FRC mode", "extreme: low latency (single buffer), every latency option on" if s.get("extreme") else
+                 "low latency (single buffer)" if s["low_latency"] else "tear-free (double buffer)"))
+    clocks = []
+    if "usb_clock" in s:
+        clocks.append("USB bus " + clock_text(USB_BUS_MHZ, s["usb_clock"]))
+    if "sdram_clock" in s:
+        clocks.append("SDRAM " + clock_text(SDRAM_MHZ, s["sdram_clock"] & 7) + (
+            " (passed the 282 MHz test at boot)" if s["sdram_clock"] & 0x80 else
+            " (failed the 282 MHz test at boot, so never 282 MHz)" if s["sdram_clock"] & 0x40 else
+            " (not tested for 282 MHz: the fast SDRAM clock was off at boot)"))
+    if clocks:
+        rows.append(("Clocks", ", ".join(clocks)))
     aud = "streaming" if f & 0x40 else "armed" if s["audio_alt"] else "idle"
     if "volume" in s:
         aud += f", volume {s['volume']:.0f} dB"
@@ -258,6 +509,8 @@ class SettingsWindow(tk.Toplevel):
         self.results = queue.Queue()
         self.closed = False
         self.status_busy = False
+        self.restarting = False
+        self.streaming = False
         self.proto = 0
         self.edid_bytes = None       # bytes as loaded/read, kept until a form field changes
         self.edid_origin = ""
@@ -354,6 +607,8 @@ class SettingsWindow(tk.Toplevel):
             self.status_rows[label].set(text)
         self.status_note.set("Refreshes every 1.5 s while this window is open.")
         self._show_settings(s)
+        self._show_restart(s)
+        self._show_overrides(s)
         if first:
             self.message.set("Changes apply immediately. “Boot default” is stored in the stick's flash and survives "
                              "replugs and reflashing.")
@@ -371,6 +626,7 @@ class SettingsWindow(tk.Toplevel):
         ttk.Label(f, text="NOW", style="Muted.TLabel").grid(row=0, column=1, sticky="w", padx=10)
         ttk.Label(f, text="BOOT DEFAULT (SAVED IN FLASH)", style="Muted.TLabel").grid(row=0, column=2, sticky="w")
         self.setting_widgets = {}
+        self.setting_names = {}
         self.hidden_rows = {}
         for row, (key, label, choices, proto, live_ok) in enumerate(SETTINGS, start=1):
             name = ttk.Label(f, text=label)
@@ -382,7 +638,8 @@ class SettingsWindow(tk.Toplevel):
             live.bind("<<ComboboxSelected>>", lambda _e, k=key: self._set_live(k))
             saved.bind("<<ComboboxSelected>>", lambda _e, k=key: self._set_saved(k))
             self.setting_widgets[key] = (live, saved, choices, proto, live_ok)
-            if key in MS2131_NOTES:
+            self.setting_names[key] = (name, label)
+            if key in OPTIONAL_NOTES:
                 self.hidden_rows[key] = (name, live, saved)
                 for w in self.hidden_rows[key]:
                     w.grid_remove()
@@ -402,6 +659,11 @@ class SettingsWindow(tk.Toplevel):
             row=len(SETTINGS) + 2, column=0, columnspan=3, sticky="w", pady=(10, 0))
         ttk.Button(f, text="Reset all boot defaults…", command=self._reset_saved).grid(
             row=len(SETTINGS) + 1, column=0, sticky="w", pady=(12, 0))
+        self.restart_button = ttk.Button(f, text="Restart card…", command=self._restart, state="disabled")
+        self.restart_button.grid(row=len(SETTINGS) + 1, column=1, sticky="w", padx=10, pady=(12, 0))
+        self.restart_note = tk.StringVar(value="")
+        ttk.Label(f, textvariable=self.restart_note, style="Muted.TLabel", wraplength=330, justify="left").grid(
+            row=len(SETTINGS) + 1, column=2, sticky="w", pady=(12, 0))
 
     def _show_settings(self, s):
         cfg = s["cfg"]
@@ -411,12 +673,19 @@ class SettingsWindow(tk.Toplevel):
             if ok and key in self.hidden_rows:
                 for w in self.hidden_rows.pop(key):
                     w.grid()
-                self.setting_notes.set(self.setting_notes.get() + "\n" + MS2131_NOTES[key])
+                self.setting_notes.set(self.setting_notes.get() + "\n" + OPTIONAL_NOTES[key])
+            choices = offered(key, choices, s["proto"])
             if not self._has_focus(live, saved):  # don't fight an open dropdown
+                live["values"] = list(choices.values())
+                saved["values"] = ["Not saved (built-in default)", *choices.values()]
                 if v is not None:
                     live.current(listed(choices, v))
+                else:  # the MS2130S lacks some of them; an empty menu looks broken
+                    live.set(NOT_AVAILABLE)
                 if sv is not None:
                     saved.current(0 if sv == 0xFF else 1 + listed(choices, sv))
+                else:
+                    saved.set(NOT_AVAILABLE)
             live.configure(state="readonly" if ok and live_ok else "disabled")
             saved.configure(state="readonly" if ok and sv is not None else "disabled")
 
@@ -426,14 +695,55 @@ class SettingsWindow(tk.Toplevel):
         focus = str(self.tk.call("focus"))
         return any(focus == str(w) or focus.startswith(f"{w}.") for w in widgets)
 
+    def _show_restart(self, s):
+        why = restart_blocked(s)
+        self.streaming = streaming(s)
+        self.restart_button.configure(state="disabled" if why or self.restarting else "normal")
+        self.restart_note.set(why[:1].upper() + why[1:] + "." if why else
+                              "Starts the firmware again without a replug, e.g. to boot with new boot defaults." +
+                              (" Interrupts the running capture for a couple of seconds." if self.streaming else ""))
+
+    def _show_overrides(self, s):
+        """Say on their rows which settings extreme overrides: they keep their own values meanwhile."""
+        for key in EXTREME_OVERRIDES:
+            name, label = self.setting_names[key]
+            name.configure(text=f"{label}\n({OVERRIDDEN})" if s.get("extreme") else label)
+
+    def _restart(self):
+        capture = ("\n\nThe card is streaming video: the running capture (LLMon's viewer, OBS, …) is interrupted for a "
+                   "couple of seconds and should reconnect by itself." if self.streaming else "")
+        if not messagebox.askyesno("Restart the card",
+                                   "Restart the card now? It leaves USB for a second or two and starts its firmware "
+                                   "again, like a replug: live settings go back to their boot defaults, and an "
+                                   "uploaded EDID that isn't saved is gone." + capture, parent=self):
+            return
+        self.restarting = True
+        self.restart_button.configure(state="disabled")
+        self.message.set("Restarting the card…")
+        before = self.stick.device
+
+        def done(s):
+            self.restarting = False
+            self._got_status(s)
+            moved = ""
+            if self.stick.device != before:
+                self.title(f"open-ms2130 settings · {self.stick.device}")
+                moved = f" It is {self.stick.device} now: press Refresh in the launcher before you open the viewer."
+            self.message.set("The card restarted and runs the firmware in its flash, with its saved settings." + moved)
+
+        def fail(exc):
+            self.restarting = False  # the button comes back with the next status the card answers
+            self.message.set(f"Restart failed: {exc}.")
+        self.run(self.stick.restart, done, err=fail)
+
     def _set_live(self, key):
         live, _saved, choices, *_ = self.setting_widgets[key]
-        val = list(choices)[live.current()]
+        val = list(offered(key, choices, self.proto))[live.current()]
         self.run(lambda: self.stick.config(key, val), lambda _v: self.message.set("Applied."))
 
     def _set_saved(self, key):
         _live, saved, choices, *_ = self.setting_widgets[key]
-        val = [0xFF, *choices][saved.current()]
+        val = [0xFF, *offered(key, choices, self.proto)][saved.current()]
         note = " Replug the stick to apply it." if key == 0x03 else ""
         self.run(lambda: self.stick.config(key | CFG_SAVED, val), lambda _v: self.message.set("Boot default saved." + note))
 

@@ -223,7 +223,7 @@ struct Hid {
         if (open_fw_only) err = "not an open-ms2130 stick";
         UsbId id = find_usb(capture_path);
         DEVINST usb = 0;
-        if (!id.valid || !is_supported_ms213x(id.vid, id.pid, is_s) || (open_fw_only && is_s) ||
+        if (!id.valid || !is_supported_ms213x(id.vid, id.pid, is_s) || (open_fw_only && !is_open_fw(capture_path)) ||
             !winusb::usb_node_for_capture(capture_path, usb))
             return;
         std::wstring path = winusb::hid_path(usb);
@@ -244,12 +244,12 @@ struct Hid {
                     report_id = vc.ReportID;
                 else if ((n = 1) && caps.NumberFeatureButtonCaps && HidP_GetButtonCaps(HidP_Feature, &bc, &n, pp) == HIDP_STATUS_SUCCESS && n)
                     report_id = bc.ReportID;
-                else report_id = is_s ? 0x01 : 0x00;
+                else report_id = (open_fw_only || is_s) ? 0x01 : 0x00;
             }
             HidD_FreePreparsedData(pp);
-        } else report_id = is_s ? 0x01 : 0x00;
-        // Report ID byte + payload: 8 bytes on the MS2130, 64 on the MS2130S.
-        if (report_len < 2) report_len = is_s ? 65 : 9;
+        } else report_id = (open_fw_only || is_s) ? 0x01 : 0x00;
+        // Report ID byte + payload: 8 bytes on open firmware, 64 on a stock MS2130S.
+        if (report_len < 2) report_len = (is_s && !open_fw_only) ? 65 : 9;
         mutex.h = winusb::open_hid_mutex(path);
         if (!mutex.ok()) { err = "cannot create HID mutex: " + win::error_text(GetLastError()); return; }
         DWORD result = WaitForSingleObject(mutex.h, 3000);

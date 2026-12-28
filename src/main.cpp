@@ -190,16 +190,18 @@ struct Viewer {
         sws_freeContext(sws); av_packet_free(&packet); av_frame_free(&frame); av_frame_free(&converted); avcodec_free_context(&codec);
         SDL_DestroyTexture(texture); SDL_DestroyRenderer(renderer); SDL_DestroyWindow(window); SDL_Quit();
     }
-    void init(bool full,bool sync) {
+    void init(bool full,bool sync,int vw,int vh) {
         require(SDL_Init(SDL_INIT_VIDEO|SDL_INIT_TIMER)==0,std::string("SDL: ")+SDL_GetError());
         SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY,"0");
         SDL_SetHint(SDL_HINT_RENDER_VSYNC,sync ? "1" : "0");
         SDL_SetHint(SDL_HINT_VIDEO_X11_NET_WM_BYPASS_COMPOSITOR,"1");
-        window=SDL_CreateWindow("LLMon",SDL_WINDOWPOS_CENTERED,SDL_WINDOWPOS_CENTERED,1280,720,SDL_WINDOW_RESIZABLE|SDL_WINDOW_ALLOW_HIGHDPI);
+        if(vw<=0 || vh<=0) { vw=1280; vh=720; }
+        window=SDL_CreateWindow("LLMon",SDL_WINDOWPOS_CENTERED,SDL_WINDOWPOS_CENTERED,vw,vh,SDL_WINDOW_RESIZABLE|SDL_WINDOW_ALLOW_HIGHDPI);
         require(window,std::string("Create window: ")+SDL_GetError());
         renderer=SDL_CreateRenderer(window,-1,SDL_RENDERER_ACCELERATED);
         if(!renderer) renderer=SDL_CreateRenderer(window,-1,SDL_RENDERER_SOFTWARE);
         require(renderer,std::string("Create renderer: ")+SDL_GetError());
+        fit_window(vw,vh);
         SDL_RendererInfo info{};
         if(SDL_GetRendererInfo(renderer,&info)==0) {
             const char *vdrv=SDL_GetCurrentVideoDriver();
@@ -209,6 +211,22 @@ struct Viewer {
         set_vsync(sync);
         if(full) toggle_fullscreen();
         SDL_SetRenderDrawColor(renderer,8,10,14,255); SDL_RenderClear(renderer); SDL_RenderPresent(renderer);
+    }
+    // Size the window so its drawable area is vw x vh pixels (1:1 with the video mode),
+    // scaled down keeping the aspect ratio if that does not fit the display's usable area.
+    void fit_window(int vw,int vh) {
+        int ww=0,wh=0,dw=0,dh=0; SDL_GetWindowSize(window,&ww,&wh);
+        if(SDL_GetRendererOutputSize(renderer,&dw,&dh)!=0 || ww<=0 || wh<=0 || dw<=0 || dh<=0) return;
+        double tw=double(vw)*ww/dw, th=double(vh)*wh/dh; // window units per video pixel (HiDPI)
+        SDL_Rect usable{};
+        int display=SDL_GetWindowDisplayIndex(window);
+        if(display>=0 && SDL_GetDisplayUsableBounds(display,&usable)==0 && usable.w>0 && usable.h>0) {
+            int top=0,left=0,bottom=0,right=0; SDL_GetWindowBordersSize(window,&top,&left,&bottom,&right);
+            double scale=std::min({1.0,double(usable.w-left-right)/tw,double(usable.h-top-bottom)/th});
+            if(scale>0) { tw*=scale; th*=scale; }
+        }
+        int nw=std::max(1,int(std::lround(tw))), nh=std::max(1,int(std::lround(th)));
+        if(nw!=ww || nh!=wh) { SDL_SetWindowSize(window,nw,nh); SDL_SetWindowPosition(window,SDL_WINDOWPOS_CENTERED,SDL_WINDOWPOS_CENTERED); }
     }
     void set_grab(bool on,bool abs_mode) {
         SDL_SetWindowGrab(window,on ? SDL_TRUE : SDL_FALSE);
@@ -375,7 +393,7 @@ int main(int argc,char **argv) {
             card_name=cap.card;
             target_mode=cap.mode;
         }
-        Viewer view; view.init(full,sync);
+        Viewer view; view.init(full,sync,demo ? 1280 : int(cap.fmt.width),demo ? 720 : int(cap.fmt.height));
         std::unique_ptr<KvmBackend> kvm;
         bool kvm_grabbed=false;
         if(!kvm_target.empty()) {
@@ -411,7 +429,8 @@ int main(int argc,char **argv) {
         double start=now_ms(),last_stats=start,last_frame=start,last_demo=0,age=0,work=0,next_reconnect=0;
         unsigned count=0,total=0,dropped=0,bad=0; bool age_valid=false,waiting=false,reconnecting=false,ms2130_tuned=false;
         int frc_restore=-1; // open-ms2130 FRC mode to put back on exit (-1 = nothing changed)
-        int frc_mode=-1;    // open-ms2130 FRC mode shown in the title (1 low-latency, 0 tear-free, -1 unknown)
+        int frc_mode=-1;    // open-ms2130 FRC mode shown in the title (2 extreme, 1 low-latency, 0 tear-free, -1 unknown)
+        int frc_fast=1;     // what L goes back to from tear-free: 2 if the stick was in extreme
         int usb_mbps=-1;    // capture link speed, checked once per (re)connect; < 5000 = USB 2.0
         std::vector<uint8_t> pattern(640*360*2);
         auto begin_reconnect = [&](const std::string &reason) {
@@ -495,10 +514,11 @@ int main(int argc,char **argv) {
                     if(k==SDLK_l && !demo && !reconnecting) {
                         std::string why;
                         int cur=ms2130::set_low_latency(path,-1,&why);
-                        int now=cur>=0 ? ms2130::set_low_latency(path,cur ? 0 : 1,&why) : -1;
+                        if(cur>0) frc_fast=cur;
+                        int now=cur>=0 ? ms2130::set_low_latency(path,ms2130::frc_toggle(cur,frc_fast),&why) : -1;
                         if(now>=0) frc_mode=now;
                         if(now<0) std::cerr << "open-ms2130: FRC mode toggle unavailable: " << why << '\n';
-                        else std::cerr << "open-ms2130: " << (now ? "low-latency single-buffer (can tear)" : "tear-free double-buffer (+1 frame)") << '\n';
+                        else std::cerr << "open-ms2130: " << (now==2 ? "extreme: low-latency single-buffer (can tear), every latency option on" : now ? "low-latency single-buffer (can tear)" : "tear-free double-buffer (+1 frame)") << '\n';
                     }
                     if(k==SDLK_p && !demo && !reconnecting && cap.running()) {
                         int v=cap.toggle_aspect();
@@ -600,6 +620,7 @@ int main(int argc,char **argv) {
                     ms2130::tune_for_v4l2(path,&prev,&frc_mode);
                     // After a reconnect the stick has rebooted to its default; keep the first-seen mode.
                     if(prev>=0 && frc_restore<0) frc_restore=prev;
+                    if(frc_mode>0) frc_fast=frc_mode;
                 }
             }
             double t=now_ms();
@@ -612,7 +633,7 @@ int main(int argc,char **argv) {
                 s << "LLMon" << (demo ? " DEMO" : "") << " | " << view.tw << 'x' << view.th << " | " << std::fixed << std::setprecision(1) << count*1000./(t-last_stats) << " fps | ";
                 if(age_valid) s << "capture age " << age+work << " ms | ";
                 s << "app " << work << " ms | skipped " << dropped << " | bad " << bad << " | VSync " << (view.vsync ? "on" : "off");
-                if(frc_mode>=0) s << " | " << (frc_mode ? "LOW LATENCY" : "TEAR-FREE");
+                if(frc_mode>=0) s << " | " << (frc_mode==2 ? "EXTREME" : frc_mode ? "LOW LATENCY" : "TEAR-FREE");
                 if(usb_mbps>0 && usb_mbps<5000) s << " | USB 2.0 LINK (use a USB 3 port)";
                 s << " | " << audio.status();
                 if(kvm) s << (kvm_grabbed ? " | KVM GRABBED (Right Ctrl)" : " | KVM ready (Right Ctrl)");
@@ -622,7 +643,7 @@ int main(int argc,char **argv) {
             }
         }
         if(frc_restore>=0 && !reconnecting && ms2130::set_low_latency(path,frc_restore)==frc_restore)
-            std::cerr << "open-ms2130: restored " << (frc_restore ? "low-latency" : "tear-free") << " FRC mode\n";
+            std::cerr << "open-ms2130: restored " << ms2130::frc_name(frc_restore) << " FRC mode\n";
         std::cerr << "Presented " << total << " frames; skipped " << dropped << "; bad " << bad << '\n';
         return 0;
     } catch(const std::exception &e) { std::cerr << "LLMon: " << e.what() << '\n'; return 1; }

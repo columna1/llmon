@@ -114,11 +114,11 @@ Mode indices come from `--probe` and can change if the device's capabilities cha
 | `Up` / `Down`, `+` / `−`, mouse wheel | Playback volume ±5% |
 | `M` | Toggle mute |
 | `P` | open-ms2130: pillarbox ↔ stretch |
-| `L` | open-ms2130: switch the stick's FRC between low-latency single buffer (the default while LLMon runs) and tear-free double buffer (+1 frame). LLMon restores the previous mode when it exits. The title bar shows `LOW LATENCY` or `TEAR-FREE`. |
+| `L` | open-ms2130: switch the stick's FRC between low-latency single buffer (the default while LLMon runs) and tear-free double buffer (+1 frame). LLMon restores the previous mode when it exits. A stick set to extreme stays in it, and `L` switches between extreme and tear-free. The title bar shows `LOW LATENCY`, `EXTREME` or `TEAR-FREE`. |
 | `Right Ctrl` or `Ctrl+Alt+G` | Grab / release keyboard and mouse for KVM |
 | `Q` or `Esc` | Close the viewer |
 
-The window keeps the video's aspect ratio. The title bar shows:
+The window opens at the video mode's size (one screen pixel per video pixel, scaled down if that does not fit the screen) and keeps the video's aspect ratio. The title bar shows:
 
 ```
 LLMon | 1920x1080 | 60.9 fps | capture age 17.3 ms | app 1.2 ms | skipped 1 | bad 0 | VSync off | LOW LATENCY | audio off
@@ -143,8 +143,8 @@ If the selected card runs the [open-ms2130](https://github.com/columna1/open-ms2
 | --- | --- |
 | ![Status tab](docs/screenshots/settings-status.png) | ![Settings tab](docs/screenshots/settings-settings.png) |
 
-- **Status** refreshes every 1.5 s. It shows the HDMI input mode with its exact refresh rate and RGB range, and the input fit: full width, fitted, or OUT OF RANGE and why. It also shows the HDMI audio rate, hot-plug state, UVC output, FRC mode, UAC state, EDID source, USB link speed and firmware build.
-- **Settings** has the FRC buffer mode (low latency / tear-free) and pillarbox or stretch. It also has the HDMI hot-plug policy (always connected, or only while streaming) and what to do with inputs too fast for the output mode (fit them narrower, or show OUT OF RANGE). The first-copy search (less delay for 30 fps games at 1440p) can be turned off. The last setting forces a USB 2.0 link for testing. MS2131 cards also get HDR support of the monitor on HDMI OUT and, if they have the audio chip for it, the level of the 3.5 mm output. Each setting has a live value and a boot default stored in the stick's flash. **Reset all boot defaults** clears the saved defaults. Settings the connected firmware doesn't support are greyed out.
+- **Status** refreshes every 1.5 s. It shows the HDMI input mode with its exact refresh rate and RGB range, and the input fit: full width, fitted, or OUT OF RANGE and why. It also shows the HDMI audio rate, hot-plug state, UVC output, FRC mode, the SDRAM and USB bus clocks (newer firmware, MS2130 and MS2131), UAC state, EDID source, USB link speed and firmware build.
+- **Settings** has the FRC buffer mode (low latency / tear-free, and with status protocol 20 extreme: low latency with every latency option on) and pillarbox or stretch. It also has the HDMI hot-plug policy (always connected, or only while streaming) and what to do with inputs too fast for the output mode (fit them narrower, or show OUT OF RANGE). The first-copy search (less delay for 30 fps games at 1440p) can be turned off. Newer firmware adds the two overclocks for 1440p with low latency: the fast SDRAM clock (282 MHz, status protocol 16; it needs its test at boot, so save it and restart) and the fast USB bus clock (320 MHz, protocol 20). With protocol 21 the firmware raises both clocks by itself for 2560×1440 at 60 fps (273 and 309 MHz), whatever these settings say; the Status tab shows the clocks in use. While extreme is set, their rows and the first-copy row say that it overrides them. The last setting forces a USB 2.0 link for testing. MS2131 cards also get HDR support of the monitor on HDMI OUT and, if they have the audio chip for it, the level of the 3.5 mm output. Each setting has a live value and a boot default stored in the stick's flash. **Reset all boot defaults** clears the saved defaults. **Restart card** starts the firmware again without a replug (status protocol 19), for example to boot with new boot defaults. It asks the firmware first whether the image in the flash can be started this way, waits up to 10 s for the card to come back and reads its status again. A running capture (LLMon's viewer, OBS) is interrupted for a couple of seconds and should reconnect; the window says so before it restarts. If the chip's loader doesn't accept the image in the flash, the card comes back in recovery mode (USB `534d:2130`, an MS2130S as `345f:0001`), and on Linux the window tells you to write the firmware again with `open-ms2130-flash -b ms2130`, `-b ms2131` or `-b ms2130s`. An MS2130S refuses a restart in the first seconds after it started; the window then says to try again. Settings the connected firmware doesn't support are greyed out or hidden, and never written to it.
 
 ![EDID tab](docs/screenshots/settings-edid.png)
 
@@ -155,7 +155,7 @@ If the selected card runs the [open-ms2130](https://github.com/columna1/open-ms2
 
 The window talks to the stick through `llmon --ms2130-hid /dev/videoN`, which passes 8-byte HID requests and responses over stdin/stdout. It uses the same HID access as the viewer: libusb on Linux, the Windows HID driver on Windows. It holds the HID interface only for each short batch of requests, so the viewer, `open-ms2130-ctl` and `ms2130_reg` keep working alongside it.
 
-While it runs, the viewer switches an open-ms2130 stick to low-latency FRC and restores the previous mode when it exits. `--no-ms2130-tune` turns this off.
+While it runs, the viewer switches an open-ms2130 stick from tear-free to low-latency FRC and restores the previous mode when it exits. `--no-ms2130-tune` turns this off.
 
 ## KVM input passthrough
 

@@ -24,6 +24,19 @@ static inline bool is_supported_ms213x(uint16_t vid, uint16_t pid, bool &is_ms21
     if (pid == 0x2132 || pid == 0x2133) { is_ms213xs = true;  return true; }
     return false;
 }
+
+// open-ms2130 FRC buffer mode (settings key 1): 0 tear-free, 1 low latency, 2 extreme (status
+// protocol >= 20: low latency with every latency option on). Extreme is at least as fast as low
+// latency, so the viewer never replaces it with 1.
+static inline const char *frc_name(int mode) {
+    return mode == 2 ? "extreme" : mode ? "low-latency" : "tear-free";
+}
+
+// The mode the viewer sets when it starts, or -1 to leave the stick as it is.
+static inline int frc_on_start(int prev) { return prev == 0 ? 1 : -1; }
+
+// The mode the L key switches to: tear-free, or back to the fast mode the stick had (1 or 2).
+static inline int frc_toggle(int cur, int fast) { return cur ? 0 : fast == 2 ? 2 : 1; }
 } // namespace ms2130
 
 #ifdef _WIN32
@@ -145,7 +158,7 @@ static int write_u16le(Hid &hid, uint16_t addr, uint16_t val) {
 }
 
 // open-ms2130 settings op 0xA2: `A2 key set val` -> resp `A2 key value known`.
-// Key 1 = FRC buffer mode (1 = single-buffer low latency, 0 = double-buffer tear-free).
+// Key 1 = FRC buffer mode (1 = single-buffer low latency, 0 = double-buffer tear-free, 2 = extreme).
 // Returns the value after the call, or -1 if the firmware lacks the op (protocol < 4).
 static int open_fw_config(Hid &hid, uint8_t key, bool set, uint8_t val) {
     uint8_t cmd[8] = { 0xa2, key, static_cast<uint8_t>(set ? 1 : 0), val };
@@ -155,18 +168,18 @@ static int open_fw_config(Hid &hid, uint8_t key, bool set, uint8_t val) {
     return resp[2];
 }
 
-// Set (on = 0/1) or query (on < 0) the open-ms2130 FRC buffer mode. Returns the mode, or -1
-// with *why set to the reason.
+// Set (on = 0/1/2) or query (on < 0) the open-ms2130 FRC buffer mode. Returns the mode, or -1
+// with *why set to the reason. Only send 2 to a stick that reported it.
 static int set_low_latency(const std::string &capture_path, int on, std::string *why = nullptr) {
     Hid hid(capture_path, true);
     if (!hid.ready()) { if (why) *why = hid.err; return -1; }
-    int v = open_fw_config(hid, 1, on >= 0, static_cast<uint8_t>(on > 0));
-    if (v < 0 && why) *why = "firmware lacks the settings op (status protocol < 4)";
+    int v = open_fw_config(hid, 1, on >= 0, static_cast<uint8_t>(on > 0 ? on : 0));
+    if (v < 0 && why) *why = "the firmware has no such setting on this card";
     return v;
 }
 
 // --ms2130-hid: 8-byte HID request/response passthrough for the launcher's open-ms2130 settings
-// window, which implements the protocol (status 0xA1, settings 0xA2, EDID 0xA3). One request per
+// window, which implements the protocol (status 0xA1, settings 0xA2, EDID 0xA3, restart 0xA4). One request per
 // stdin line, "TIMEOUT_MS HEX" (up to 8 bytes); one answer per line, "OK HEX" (8 bytes) or
 // "ERR reason". The interface is held only until stdin closes, so the viewer can use it in between.
 static int hid_passthrough(const std::string &capture_path) {
@@ -206,7 +219,7 @@ static int hid_passthrough(const std::string &capture_path) {
 // Apply low-latency MS2130 register tweaks over HID IF 4 (non-fatal on error or non-MS2130 devices).
 // On open-ms2130 firmware this selects the single-buffer FRC mode; *prev_frc receives the mode it
 // replaced (or -1) so the caller can restore the firmware's tear-free default on exit.
-// *cur_frc receives the mode now active (1 low-latency, 0 tear-free, -1 unknown/not open-ms2130).
+// *cur_frc receives the mode now active (2 extreme, 1 low-latency, 0 tear-free, -1 unknown/not open-ms2130).
 static bool tune_for_v4l2(const std::string &capture_path, int *prev_frc = nullptr, int *cur_frc = nullptr) {
     if (prev_frc) *prev_frc = -1;
     if (cur_frc) *cur_frc = -1;
@@ -219,12 +232,13 @@ static bool tune_for_v4l2(const std::string &capture_path, int *prev_frc = nullp
     if (is_open_fw(capture_path)) {
         std::string why;
         int prev = set_low_latency(capture_path, -1, &why);
-        int now = prev >= 0 ? set_low_latency(capture_path, 1, &why) : -1;
+        int target = frc_on_start(prev);
+        int now = target >= 0 ? set_low_latency(capture_path, target, &why) : prev;
         if (cur_frc) *cur_frc = now >= 0 ? now : prev;
-        if (now == 1) {
+        if (now >= 1) {
             if (prev_frc) *prev_frc = prev;
             std::cerr << "open-ms2130 firmware detected (single-buffer low-latency FRC"
-                      << (prev == 0 ? " selected, tear-free restored on exit" : "")
+                      << (prev == 0 ? " selected, tear-free restored on exit" : now == 2 ? ", extreme" : "")
                       << "; L toggles tear-free)\n";
         } else {
             std::cerr << "open-ms2130 firmware detected (frame-rate lock active; FRC mode toggle unavailable: "

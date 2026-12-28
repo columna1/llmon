@@ -119,11 +119,12 @@ struct Hid {
     bool is_s = false;
     std::string err = "not an MS2130 stick";
 
-    // open_fw_only: only the open-ms2130 firmware's stick (MS2130, not MS2130S) is wanted.
+    // The open firmware uses the same 8-byte reports on every board, including MS2130S.
     Hid(const std::string &v4l2_path, bool open_fw_only) {
         if (open_fw_only) err = "not an open-ms2130 stick";
         UsbId id = find_usb(v4l2_path);
-        if (!id.valid || !is_supported_ms213x(id.vid, id.pid, is_s) || (open_fw_only && is_s)) return;
+        if (!id.valid || !is_supported_ms213x(id.vid, id.pid, is_s) || (open_fw_only && !is_open_fw(v4l2_path))) return;
+        if (open_fw_only) is_s = false; // only the stock MS2130S uses 64-byte reports
         if (libusb_init(&ctx) < 0) { ctx = nullptr; err = "libusb initialisation failed"; return; }
         libusb_device **list = nullptr;
         ssize_t cnt = libusb_get_device_list(ctx, &list);
