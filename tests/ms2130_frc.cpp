@@ -20,5 +20,8 @@ int main() {
     expect(frc_toggle(0, 0) == 1 && frc_toggle(0, -1) == 1, "L never sends a mode the stick didn't report");
     expect(std::string(frc_name(0)) == "tear-free" && std::string(frc_name(1)) == "low-latency"
            && std::string(frc_name(2)) == "extreme", "mode names");
+    expect(aspect_next(1, 2) == 2 && aspect_next(2, 2) == 0 && aspect_next(0, 2) == 1, "P goes through all three layouts");
+    expect(aspect_next(1, 1) == 0 && aspect_next(0, 1) == 1, "P never sets native on a card without it");
+    expect(aspect_next(2, 1) == 0, "P leaves an unknown layout for stretch");
     return 0;
 }

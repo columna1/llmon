@@ -179,13 +179,16 @@ struct Capture {
         return true;
     }
     void release(Frame &f) { queue(f.index); f.data=nullptr; }
-    // open-ms2130 maps pillarbox/stretch onto the UVC backlight-compensation control.
-    // Returns the new value, or -1 if the device has no such control.
-    int toggle_aspect() {
+    // open-ms2130 maps the picture layout (ms2130::aspect_name) onto the UVC backlight-compensation
+    // control, whose maximum says whether the card has the native one. Returns the new value, or -1 if the device has no such control.
+    int next_aspect(bool open_fw) {
         v4l2_control ctrl{};
         ctrl.id=V4L2_CID_BACKLIGHT_COMPENSATION;
         if(fd<0 || ioctl(fd,VIDIOC_G_CTRL,&ctrl)!=0) return -1;
-        ctrl.value=ctrl.value ? 0 : 1;
+        v4l2_queryctrl range{};
+        range.id=ctrl.id;
+        int max=open_fw && ioctl(fd,VIDIOC_QUERYCTRL,&range)==0 ? range.maximum : 1;
+        ctrl.value=ms2130::aspect_next(ctrl.value,max);
         return ioctl(fd,VIDIOC_S_CTRL,&ctrl)==0 ? ctrl.value : -1;
     }
 };

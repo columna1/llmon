@@ -425,15 +425,17 @@ struct Capture {
         if (f.sample) f.sample->Release();
         f = Frame{};
     }
-    // open-ms2130 maps pillarbox/stretch onto the UVC backlight-compensation control.
-    // Returns the new value, or -1 if the device has no such control.
-    int toggle_aspect() {
+    // open-ms2130 maps the picture layout (ms2130::aspect_name) onto the UVC backlight-compensation
+    // control, whose maximum says whether the card has the native one. Returns the new value, or -1 if the device has no such control.
+    int next_aspect(bool open_fw) {
         if (!source) return -1;
         mf::Com<IAMVideoProcAmp> amp;
         if (FAILED(source->QueryInterface(IID_PPV_ARGS(amp.put())))) return -1;
         long value = 0, flags = 0;
         if (FAILED(amp->Get(VideoProcAmp_BacklightCompensation, &value, &flags))) return -1;
-        value = value ? 0 : 1;
+        long lo = 0, hi = 1, step = 0, def = 0, caps = 0;
+        if (!open_fw || FAILED(amp->GetRange(VideoProcAmp_BacklightCompensation, &lo, &hi, &step, &def, &caps))) hi = 1;
+        value = ms2130::aspect_next(int(value), int(hi));
         return SUCCEEDED(amp->Set(VideoProcAmp_BacklightCompensation, value, VideoProcAmp_Flags_Manual)) ? int(value) : -1;
     }
 };

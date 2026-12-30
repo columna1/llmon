@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <stdbool.h>
 #include <string.h>
+#include <dirent.h>
 #include <libusb.h>
 
 #define HID_REPORT_GET 0x01
@@ -45,7 +46,11 @@ static int open_ms2130(int target_idx) {
                 if (found == target_idx) {
                     int r = libusb_open(list[i], &devh);
                     if (r == 0) {
-                        is_ms213xs = known_devices[k].ms213xs;
+                        /* open-ms213x takes the same 8-byte requests on every board */
+                        unsigned char maker[32] = "";
+                        if (desc.iManufacturer)
+                            libusb_get_string_descriptor_ascii(devh, desc.iManufacturer, maker, sizeof maker - 1);
+                        is_ms213xs = known_devices[k].ms213xs && strncmp((char *)maker, "open-ms2130", 11) != 0;
                         ms_hid_if = known_devices[k].hid_if;
                         fprintf(stderr, "Opened %s (bus %u addr %u, %04x:%04x)\n",
                                 known_devices[k].name,
@@ -248,30 +253,35 @@ static void code_verify(const char *ihx, uint16_t start, uint16_t end) {
     printf("\n");
 }
 
-static int sym_lookup(const char *dir, const char *sym, uint16_t *addr) {
-    static const char *files[] = { "open_ms2130.map", "video.rst", "dwc3.rst", "uvc.rst",
-                                   "hdmirx.rst", "usb_hid.rst", "audio.rst", "nosig.rst" };
+static int sym_in_file(const char *dir, const char *file, int is_map, const char *sym, uint16_t *addr) {
     char path[1024], line[512], want[160];
     snprintf(want, sizeof want, "%s:", sym);
-    for (unsigned i = 0; i < sizeof files / sizeof files[0]; i++) {
-        snprintf(path, sizeof path, "%s/%s", dir, files[i]);
-        FILE *f = fopen(path, "r");
-        if (!f) continue;
-        while (fgets(line, sizeof line, f)) {
-            char kind[4], name[160];
-            unsigned a, ln;
-            if (i == 0) {
-                if (sscanf(line, " %3[A-Z]: %x %159s", kind, &a, name) == 3 && strcmp(name, sym) == 0) {
-                    fclose(f); *addr = (uint16_t)a; return 0;
-                }
-            } else if (sscanf(line, " %x %u %159s", &a, &ln, name) == 3 && strcmp(name, want) == 0 &&
-                       a >= 0x1000 && a < 0x2000) {
-                fclose(f); *addr = (uint16_t)a; return 0;
-            }
-        }
-        fclose(f);
+    snprintf(path, sizeof path, "%s/%s", dir, file);
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    while (fgets(line, sizeof line, f)) {
+        char kind[4], name[160];
+        unsigned a, ln;
+        int hit = is_map ? sscanf(line, " %3[A-Z]: %x %159s", kind, &a, name) == 3 && strcmp(name, sym) == 0
+                         : sscanf(line, " %x %u %159s", &a, &ln, name) == 3 && strcmp(name, want) == 0;
+        /* Only XDATA can be read over HID: bits and internal RAM have small addresses */
+        if (hit && a >= 0x1000 && a < 0x2000) { fclose(f); *addr = (uint16_t)a; return 0; }
     }
+    fclose(f);
     return -1;
+}
+
+static int sym_lookup(const char *dir, const char *sym, uint16_t *addr) {
+    if (sym_in_file(dir, "open_ms2130.map", 1, sym, addr) == 0) return 0;
+    DIR *d = opendir(dir);
+    if (!d) return -1;
+    int r = -1;
+    for (struct dirent *e; r != 0 && (e = readdir(d)); ) {
+        size_t n = strlen(e->d_name);
+        if (n > 4 && strcmp(e->d_name + n - 4, ".rst") == 0) r = sym_in_file(dir, e->d_name, 0, sym, addr);
+    }
+    closedir(d);
+    return r;
 }
 
 static void usb_state(void) {
@@ -351,12 +361,12 @@ static void vid_state(const char *dir) {
     if (r[0] == 0x89 && r[0x10] == 0 && (r[0x14] | (r[0x15] << 8)) == 0x000c)
         printf("  !! looks like 'no frame start' stall (status=0, fill stuck at UVC header)\n");
     if (dir) {
-        static const char *syms[] = { "_video_streaming", "_wd_dbg_pulse_cnt", "_wd_dbg_rearm_cnt",
-                                      "_wd_dbg_vsync_cnt", "_bulk_xfer_active", "_bulk_ep_ending",
-                                      "_hdmi_locked", "_stream_active", "_wd_recover_phase",
-                                      "_ep7_start_pending", "_dwc3_dbg_cmd_timeouts", "_dwc3_dbg_to_ep",
+        static const char *syms[] = { "_wd_dbg_pulse_cnt", "_wd_dbg_rearm_cnt", "_wd_dbg_vsync_cnt",
+                                      "_wd_recover_phase", "_usb_dbg_stalls", "_usb_dbg_stall_restarts",
+                                      "_usb_dbg_retries", "_dwc3_dbg_cmd_timeouts", "_dwc3_dbg_to_ep",
                                       "_dwc3_dbg_to_cmd", "_dwc3_dbg_max_ep", "_dwc3_dbg_max_cmd",
-                                      "_dwc3_dbg_max_polls", "_vid_dbg_start_trb", "_vid_dbg_start_cnt", "_aud_dbg_end_timeouts", "_audio_streaming",
+                                      "_dwc3_dbg_max_polls", "_aud_dbg_end_timeouts", "_aud_dbg_stalls",
+                                      "_hdmi_dbg_acquires", "_hdmi_dbg_stalls", "_hdmi_dbg_no_frames",
                                       "_settings_dbg_state", "_settings_dbg_next_slot", "_settings_dbg_erases",
                                       "_settings_dbg_write_errs", "_hdmi_dbg_avi_q", "_hdmi_dbg_avi_vic",
                                       "_vid_dbg_flushes", "_vid_dbg_flush_ms", "_vid_dbg_pwr_save",
@@ -367,7 +377,7 @@ static void vid_state(const char *dir) {
         build_check(dir);
         for (unsigned i = 0; i < sizeof syms / sizeof syms[0]; i++) {
             uint16_t a; uint8_t v = 0;
-            if (sym_lookup(dir, syms[i], &a) < 0) { printf("  %-22s (not in map)\n", syms[i] + 1); continue; }
+            if (sym_lookup(dir, syms[i], &a) < 0) continue;   /* other board or older build */
             ms_read_reg(a, &v);
             if (strcmp(syms[i], "_dwc3_dbg_max_polls") == 0 || strcmp(syms[i], "_settings_dbg_next_slot") == 0) {
                 uint8_t hi = 0;
@@ -378,7 +388,25 @@ static void vid_state(const char *dir) {
             }
         }
         /* SDRAM read-delay calibration (video_sdram_calibrate): chosen tap, window, per-tap map,
-         * at 180 MHz and (open-ms2130 with > 1080p modes) at the 210 MHz SDRAM clock */
+         * at each SDRAM clock */
+        uint16_t cal;
+        if (sym_lookup(dir, "_sdram_dbg_cal", &cal) == 0) {     /* sdram_cal_t: tap, win, pass[4] */
+            static const char *mhz[] = { "180", "210", "282", "306", "273" };
+            uint8_t live = 0;
+            ms_read_reg(0xF5C1, &live);
+            printf("  live sdram tap (F5C1[4:0]) = %u\n", live & 0x1F);
+            for (int k = 0; k < 5; k++) {
+                uint8_t c[6] = {0};
+                char map[33];
+                for (int i = 0; i < 6; i++) ms_read_reg((uint16_t)(cal + k * 6 + i), &c[i]);
+                if (c[1] == 0xFF) { printf("  sdram %sM: not tested\n", mhz[k]); continue; }
+                for (int t = 0; t < 32; t++) map[t] = (c[2 + (t >> 3)] >> (t & 7)) & 1 ? '+' : '.';
+                map[32] = 0;
+                printf("  sdram %sM: tap %u%s, window %u, taps 0..31 = %s\n", mhz[k], c[0],
+                       c[0] == 0xFF ? " (none good enough)" : "", c[1], map);
+            }
+        }
+        /* older builds, and the MS2130S and MS2131S */
         for (int k = 0; k < 2; k++) {
             uint16_t at, aw, ap;
             if (sym_lookup(dir, k ? "_sdram_dbg_tap2" : "_sdram_dbg_tap", &at) != 0 ||
@@ -400,8 +428,8 @@ static void vid_state(const char *dir) {
         uint16_t a;
         if (sym_lookup(dir, "_gl_dbg_state", &a) == 0) {
             static const char *g8[] = { "_vid_dbg_pll2_fast", "_vid_dbg_pll2_mode", "_vid_dbg_frc_big",
-                                        "_gl_dbg_on", "_gl_dbg_state", "_gl_dbg_target", "_gl_dbg_max",
-                                        "_gl_dbg_in_ev", "_gl_dbg_out_ev", "_gl_dbg_jumps", "_gl_dbg_outliers",
+                                        "_gl_dbg_on", "_gl_dbg_state", "_gl_dbg_slips", "_gl_dbg_max",
+                                        "_gl_dbg_in_ev", "_gl_dbg_out_ev", "_gl_dbg_jumps", "_gl_dbg_settle",
                                         "_gl_dbg_late", "_gl_dbg_late_in", "_gl_dbg_late_out", "_gl_dbg_gap_max" };
             printf("  ");
             for (unsigned i = 0; i < sizeof g8 / sizeof g8[0]; i++) {
@@ -416,11 +444,11 @@ static void vid_state(const char *dir) {
             int16_t e = (int16_t)(lo | (hi << 8));
             printf("\n  genlock error = %d (%.0f us, + = output late), last vtot correction = %d lines\n",
                    e, e * 125.0 / 64.0, (int8_t)c);
-            if (sym_lookup(dir, "_gl_dbg_slow", &a) == 0) {
+            if (sym_lookup(dir, "_gl_dbg_tgt", &a) == 0) {
                 uint8_t sl = 0, sh = 0;
                 ms_read_reg(a, &sl); ms_read_reg((uint16_t)(a + 1), &sh);
-                printf("  slow-input target offset = %.0f us (input write - output read time)\n",
-                       (sl | (sh << 8)) * 125.0 / 64.0);
+                printf("  genlock target = %.0f us (output VSYNC after the input VSYNC)\n",
+                       (int16_t)(sl | (sh << 8)) * 125.0 / 64.0);
             }
             if (sym_lookup(dir, "_gl_dbg_log_i", &a) == 0) ms_read_reg(a, &li);
             if (sym_lookup(dir, "_gl_dbg_log", &a) == 0) {

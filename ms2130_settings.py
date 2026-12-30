@@ -31,20 +31,24 @@ RELOAD_REFUSALS = {
        "this feature). Unplug and replug the card to start it",
     5: "the chip isn't in the state for it. Unplug and replug the card instead",
 }
-# An MS2130S answers 5 until it has written its flash header back, up to about 5 s after a start
+# An MS2130S or MS2131S answers 5 until it has written its flash header back, up to about 5 s after a start
 RELOAD_NOT_YET_S = "the firmware hasn't finished its own start yet (about 5 s). Wait a few seconds and try again"
 # A restart interrupts a running capture like a replug. False: don't offer it while the card streams video
 RESTART_WHILE_STREAMING = True
 # The chip's ROM loader as a USB device: what a card comes back as when the loader didn't accept the image
 ROM_LOADER = ("534d", "2130")
-ROM_LOADER_S = ("345f", "0001")  # that of an MS2130S
-BOARDS = {"2130": "ms2130", "2131": "ms2131", "2132": "ms2130s"}  # USB product ID of the card -> open-ms2130-flash -b
+ROM_LOADER_S = ("345f", "0001")  # that of an MS2130S or MS2131S
+BOARDS = {"2130": "ms2130", "2131": "ms2131", "2132": "ms2130s", "2133": "ms2131s"}  # USB product ID of the card -> open-ms2130-flash -b
 SYSFS_V4L = pathlib.Path("/sys/class/video4linux")
 USBFS = pathlib.Path("/dev/bus/usb")
-# bFrameIndex 1..11 (status protocol >= 9), 12..14 (>= 12: small ambilight sizes), 15 (>= 14)
+# Status page 3 d1: 1..11 (status protocol >= 9), 12..14 (>= 12: small ambilight sizes), 15 (>= 14), and
+# from 16 on the sizes only the MS2130S and MS2131S have
 UVC_SIZES = [(1920, 1080), (1600, 1200), (1360, 768), (1280, 1024), (1280, 960), (1280, 720),
              (1024, 768), (800, 600), (720, 576), (720, 480), (640, 480),
-             (640, 360), (384, 216), (320, 240), (2560, 1440)]
+             (640, 360), (384, 216), (320, 240), (2560, 1440),
+             (3840, 2160), (4096, 2160), (2560, 1080), (1920, 1200), (1280, 800)]
+UVC_FORMATS = {1: "YUY2", 2: "MJPEG", 3: "NV12", 4: "RGB24"}  # the last two: MS2130S and MS2131S
+LAYOUTS = {0: "stretch", 1: "pillarbox", 2: "native"}
 CS_NAMES = ["RGB", "YCbCr 4:2:2", "YCbCr 4:4:4", "YCbCr 4:2:0"]
 EDID_SOURCES = ["built-in", "uploaded (until replug)", "saved custom (loaded at boot)", "from the monitor on HDMI OUT"]
 NOT_AVAILABLE = "Not available on this card"
@@ -63,13 +67,14 @@ USB_BUS_MHZ = {0: 250, 1: 320, 2: 309}
 # key, label, {value: text}, minimum status protocol, live value changeable
 SETTINGS = [
     (0x01, "FRC buffer mode", {2: "Extreme (low latency, every latency option on)",
-                               1: "Low latency (single buffer, can tear)", 0: "Tear-free (double buffer, +1 frame)"}, 4, True),
-    (0x06, "First-copy search at 1440p", {1: "On: for 30 fps games", 0: "Off: better for 60 fps content"}, 15, True),
-    (0x02, "Aspect ratio", {1: "Pillarbox / letterbox", 0: "Stretch to fill"}, 5, True),
+                               1: "Low latency (can tear)", 0: "Tear-free (up to +1 frame)"}, 4, True),
+    (0x06, "First-copy search, 30 fps output", {1: "On: for 30 fps games", 0: "Off: better for 60 fps content"}, 15, True),
+    (0x02, "Aspect ratio", {1: "Pillarbox / letterbox", 2: "Native: 1:1 in the top-left corner", 0: "Stretch to fill"}, 5, True),
     (0x04, "HDMI hot-plug (HPD)", {1: "Only while streaming (stock-like, lowest idle power)", 0: "Always connected"}, 10, True),
     (0x05, "Inputs too fast for the output", {1: "Fit: store narrower, slightly softer", 0: "Show the OUT OF RANGE screen"}, 11, True),
     (0x07, "HDR of the HDMI OUT monitor", {1: "Offered to the source", 0: "Hidden from the source (as stock)"}, 15, True),
     (0x08, "3.5 mm output level", JACK_LEVELS, 15, True),
+    (0x0D, "Line-in jack", {1: "Mixed into the USB audio", 0: "Off"}, 15, True),
     (0x09, "Fast SDRAM clock", {1: "On: 282 MHz for 1440p with low latency", 0: "Off: no 282 MHz"}, 16, True),
     (0x0C, "Fast USB bus clock", {1: "On: 320 MHz for 1440p YUY2 with low latency", 0: "Off: no 320 MHz"}, 20, True),
     (0x03, "USB link at boot", {1: "Force USB 2.0 High-Speed (testing)", 0: "USB 3.0 SuperSpeed capable"}, 5, False),
@@ -78,11 +83,14 @@ SETTINGS = [
 EXTREME_OVERRIDES = (0x06, 0x09, 0x0C)
 OVERRIDDEN = "overridden: on while extreme is set"
 # Values that came after their setting: (key, value) -> minimum status protocol
-VALUE_PROTO = {(0x01, 2): 20}
+VALUE_PROTO = {(0x01, 2): 20, (0x02, 2): 22}
+# Values an MS2130S or MS2131S doesn't have. It would store them as a boot default all the same
+NOT_ON_S = {(0x02, 2)}
 # Settings of the MS2131 or of newer firmware, and their notes: hidden until the firmware answers for them
 OPTIONAL_NOTES = {
     0x07: "HDR of the HDMI OUT monitor: lets the source send HDR. The capture isn't tone-mapped, so it looks washed out.",
     0x08: "3.5 mm output level: only the jack; USB audio and HDMI OUT stay as they are.",
+    0x0D: "Line-in jack: mixed with the HDMI sound in the USB audio (MS2131S).",
     0x09: "Fast SDRAM clock: 2560×1440 streams started with low latency run the SDRAM at 282 MHz (an overclock; stock "
           "180), from the next stream start, if the chip passed the test at boot. The test only runs if the boot "
           "default was “On” at boot, so save it and restart or replug the card; the Status tab shows the result.",
@@ -102,9 +110,10 @@ def listed(choices, value):
     return list(choices).index(max((c for c in choices if c <= value), default=0))
 
 
-def offered(key, choices, proto):
-    """The choices of a setting that firmware with this status protocol has."""
-    return {v: text for v, text in choices.items() if proto >= VALUE_PROTO.get((key, v), 0)}
+def offered(key, choices, proto, chip_s=False):
+    """The choices of a setting that firmware with this status protocol has (chip_s: on an MS2130S or MS2131S)."""
+    return {v: text for v, text in choices.items()
+            if proto >= VALUE_PROTO.get((key, v), 0) and not (chip_s and (key, v) in NOT_ON_S)}
 
 
 def needs_proto(key, value):
@@ -209,6 +218,7 @@ class Stick:
         self.windows_link = str(device).startswith("\\\\?\\")
         self.port = None if self.windows_link else usb_port(device)
         self.proto = None  # status protocol of the firmware, once a status was read
+        self.chip_s = False  # an MS2130S or MS2131S, likewise
 
     def _hid_command(self):
         # A queued write or a refresh can run even after a restart timed out.
@@ -238,7 +248,7 @@ class Stick:
 
     # ---- status (0xA1) and settings (0xA2) ----
     def status(self):
-        pages = [0, 1, 2, 3, 4, 8, 9, 11, 12, 13, 14, 15, 16]
+        pages = [0, 1, 2, 3, 4, 8, 9, 11, 12, 13, 14, 15, 16, 17, 18]
         keys = [k for k, *_ in SETTINGS] + [k | CFG_SAVED for k, *_ in SETTINGS]
         r = self.xfer([bytes([OP_STATUS, p]) for p in pages] + [bytes([OP_CONFIG, k, 0, 0]) for k in keys])
         pg = {}
@@ -257,7 +267,9 @@ class Stick:
              "fmt": d3[0] if d3 else 0, "frame": d3[1] if d3 else 0, "interval": le(d3, 2, 4) if d3 else 0,
              "uid_valid": d4[2], "low_latency": d4[3] & 1, "extreme": int(d4[0] >= 20 and d4[3] & 2 != 0),
              "build_flags": d4[4], "edid_flags": d4[5], "cfg": cfg}
-        self.proto = s["proto"]
+        # Those chips have another video path, without the latency setting that every other build has
+        s["chip_s"] = s["proto"] >= 4 and cfg.get(0x01) is None
+        self.proto, self.chip_s = s["proto"], s["chip_s"]
         if pg[8]:
             s.update(hw_live=pg[8][5] & 1)
         # An MS2130S has neither clock to choose: it answers "unknown" for both settings, and 3 and 0 here
@@ -278,11 +290,17 @@ class Stick:
         if pg[15] and pg[16] and s["proto"] >= 11:
             s.update(in_state=pg[15][0], fit_flags=pg[15][1], mem_w=le(pg[15], 2, 2), sdram_load=le(pg[15], 4, 2),
                      raw_w=le(pg[16], 0, 2), raw_h=le(pg[16], 2, 2), in_htot=le(pg[16], 4, 2))
+        if pg[17] and s["proto"] >= 17:
+            s.update(link_errors=[le(pg[17], o, 2) for o in (0, 2, 4)])
+        if pg[18] and s["proto"] >= 22 and not s["chip_s"]:  # all 0 on an MS2130S
+            s.update(pic_w=le(pg[18], 0, 2), pic_h=le(pg[18], 2, 2), pic_flags=pg[18][4], layout=pg[18][5])
         return s
 
     def config(self, key, value):
         if self.proto is not None and self.proto < needs_proto(key, value):  # never sent to firmware that predates it
             raise StickError(f"this firmware (status protocol {self.proto}) doesn't have this setting")
+        if self.chip_s and (key & ~CFG_SAVED, value) in NOT_ON_S:
+            raise StickError("the MS2130S and MS2131S don't have this value")
         r = self.xfer([(bytes([OP_CONFIG, key, 1, value]), SAVE_TIMEOUT_MS if key & CFG_SAVED or key == CFG_RESET else 300)])[0]
         if r[0] != OP_CONFIG or r[1] != key or r[3] != 1:
             raise StickError("the firmware doesn't support this setting")
@@ -312,7 +330,7 @@ class Stick:
         port = self.port
         product = self.device.lower().partition("&pid_")[2][:4] if self.windows_link else (usb_id(port) or ("", ""))[1]
         board = BOARDS.get(product)
-        loader = ROM_LOADER_S if board == "ms2130s" else ROM_LOADER
+        loader = ROM_LOADER_S if board in ("ms2130s", "ms2131s") else ROM_LOADER
         awake = host_awake(port)
         try:
             return self._restart(port, board, loader, sleep, clock)
@@ -329,7 +347,7 @@ class Stick:
             if r[0] != OP_RELOAD or r[1] != go:
                 raise StickError("bad answer from the firmware. Nothing was restarted")
             if r[2]:
-                why = RELOAD_NOT_YET_S if r[2] == 5 and board == "ms2130s" else RELOAD_REFUSALS.get(
+                why = RELOAD_NOT_YET_S if r[2] == 5 and loader == ROM_LOADER_S else RELOAD_REFUSALS.get(
                     r[2], f"the firmware refused (code {r[2]})")
                 raise StickError(why + ". Nothing was restarted")
         # A busy or silent HID interface doesn't prove a disconnect. A new device number
@@ -427,11 +445,27 @@ def clock_text(table, value):
     return f"{table[value]} MHz" if value in table else f"unknown (value {value})"
 
 
+def link_text(errors):
+    """TMDS errors per channel (0x7FFF = that many or more, 0xFFFF = no count), or None without any count."""
+    if all(n == 0xFFFF for n in errors):
+        return None
+    if not any(errors):
+        return "no errors since the last link setup"
+    counts = ", ".join(f"ch{i} " + ("no count" if n == 0xFFFF else f"{n}+" if n == 0x7FFF else str(n)) for i, n in enumerate(errors))
+    hint = " (cable or source at its limit?)" if any(0 < n < 0xFFFF for n in errors) else ""
+    return f"errors since the last link setup: {counts}{hint}"
+
+
 def describe(s):
     """Status lines as (label, text) for the Status tab."""
     f = s["flags"]
     rows = []
-    if f & 1:
+    no_frames = f & 1 and s.get("fit_flags", 0) & 4
+    if no_frames:
+        rows.append(("HDMI input", f"a {s['clk_raw'] * 375 / 64 / 1000:.2f} MHz clock but no picture: a bad cable or connection, "
+                                   "or a source above 340 MHz (e.g. 4K60), whose clock is a quarter of the link rate"))
+        rows.append(("HDMI audio", "—"))
+    elif f & 1:
         fps = 24e6 / s["ticks"] if s["ticks"] else 0
         cs = CS_NAMES[s["cs"]] if s["cs"] < 4 else "?"
         if s["cs"] == 0 and "rgb_full" in s:
@@ -452,7 +486,14 @@ def describe(s):
                 4: f"OUT OF RANGE: too fast for this output mode{load}",
             }.get(st, "—")))
         rate = s["audio_rate"]
-        note = " (unsupported: the MS2130 only takes ≤ 48 kHz)" if rate > 48000 else " (resampled to 48 kHz)" if rate != 48000 else ""
+        most = 96000 if s["proto"] >= 18 else 48000
+        note = (f" (unsupported: this firmware only takes ≤ {most // 1000} kHz)" if rate > most else
+                " (resampled to 48 kHz)" if rate != 48000 else "")
+        if s.get("aud_health", 0) & 1:
+            note += ", audio FIFO stuck"
+        link = link_text(s["link_errors"]) if "link_errors" in s else None
+        if link:
+            rows.append(("HDMI link", link))
         rows.append(("HDMI audio", f"{rate} Hz{note}"))
     else:
         rows.append(("HDMI input", f"NO SIGNAL (+5V {'present' if f & 2 else 'absent'}, TMDS clock "
@@ -463,14 +504,18 @@ def describe(s):
         rows.append(("Hot-plug (HPD)", ("high" if ef & 0x20 else "low: the source sees no display") + ", " +
                      ("only while streaming" if ef & 0x10 else "always connected")))
     i = max(0, s["frame"] - 1)
-    w, h = UVC_SIZES[i] if s["proto"] >= 9 and i < (15 if s["proto"] >= 14 else 14 if s["proto"] >= 12 else 11) else (0, 0)
+    w, h = UVC_SIZES[i] if s["proto"] >= 9 and i < (len(UVC_SIZES) if s["proto"] >= 14 else 14 if s["proto"] >= 12 else 11) else (0, 0)
     fps = 1e7 / s["interval"] if s["interval"] else 0
     screen = "OUT OF RANGE" if s.get("fit_flags", 0) & 2 else "NO SIGNAL"
     state = (f"streaming the {screen} screen" if f & 0x10 else "streaming live") if f & 8 else "idle"
-    rows.append(("UVC output", f"{'MJPEG' if s['fmt'] == 2 else 'YUY2'} {w}×{h} @ {fps:.2f} fps, {state}, "
-                               f"{'pillarbox' if f & 0x80 else 'stretch'}"))
-    rows.append(("FRC mode", "extreme: low latency (single buffer), every latency option on" if s.get("extreme") else
-                 "low latency (single buffer)" if s["low_latency"] else "tear-free (double buffer)"))
+    rows.append(("UVC output", f"{UVC_FORMATS.get(s['fmt'], 'YUY2')} {w}×{h} @ {fps:.2f} fps, {state}, "
+                               f"{LAYOUTS.get(s.get('layout', int(f & 0x80 != 0)), 'unknown layout')}"))
+    if f & 1 and s.get("pic_w"):
+        rows.append(("Picture", f"{s['pic_w']}×{s['pic_h']}, {'top left' if s['pic_flags'] & 1 else 'centred'} in the frame, "
+                                f"{'1:1 (pixel-exact)' if s['pic_flags'] & 2 else 'scaled'}"))
+    if not s.get("chip_s"):
+        rows.append(("FRC mode", "extreme: low latency, every latency option on" if s.get("extreme") else
+                     "low latency (can tear)" if s["low_latency"] else "tear-free (whole frames)"))
     clocks = []
     if "usb_clock" in s:
         clocks.append("USB bus " + clock_text(USB_BUS_MHZ, s["usb_clock"]))
@@ -498,6 +543,8 @@ def describe(s):
 
 
 class SettingsWindow(tk.Toplevel):
+    chip_s = False  # an MS2130S or MS2131S, as the last status said
+
     def __init__(self, master, binary, device, name="open-ms2130"):
         super().__init__(master)
         self.stick = Stick(binary, device)
@@ -596,15 +643,21 @@ class SettingsWindow(tk.Toplevel):
     def _got_status(self, s):
         self.status_busy = False
         first = self.proto == 0
-        self.proto = s["proto"]
+        self.proto, self.chip_s = s["proto"], s["chip_s"]
         rows = describe(s)
+        for label in self.status_rows.keys() - dict(rows).keys():  # e.g. the link errors, once the signal is gone
+            for w in self.status_rows.pop(label)[1]:
+                w.destroy()
         for i, (label, text) in enumerate(rows):
             if label not in self.status_rows:
-                ttk.Label(self.status_grid, text=label.upper(), style="Muted.TLabel", width=16).grid(row=i, column=0, sticky="nw", pady=3)
                 var = tk.StringVar()
-                ttk.Label(self.status_grid, textvariable=var, wraplength=640).grid(row=i, column=1, sticky="w", pady=3)
-                self.status_rows[label] = var
-            self.status_rows[label].set(text)
+                self.status_rows[label] = var, (
+                    ttk.Label(self.status_grid, text=label.upper(), style="Muted.TLabel", width=16),
+                    ttk.Label(self.status_grid, textvariable=var, wraplength=640))
+            var, (name, value) = self.status_rows[label]
+            name.grid(row=i, column=0, sticky="nw", pady=3)
+            value.grid(row=i, column=1, sticky="w", pady=3)
+            var.set(text)
         self.status_note.set("Refreshes every 1.5 s while this window is open.")
         self._show_settings(s)
         self._show_restart(s)
@@ -645,8 +698,10 @@ class SettingsWindow(tk.Toplevel):
                     w.grid_remove()
         notes = ("FRC buffer mode: LLMon switches to low latency while the viewer runs (L toggles) and restores the "
                  "previous mode when it exits.\n"
-                 "First-copy search: less delay for 30 fps games at 2560×1440 with low latency. With 60 fps content it can "
-                 "show a tear near the bottom every few seconds.\n"
+                 "First-copy search: less delay for 30 fps games in a 30 fps YUY2 output with low latency. With 60 fps "
+                 "content it can show a tear near the bottom every few seconds.\n"
+                 "Aspect ratio: “Native” (firmware with status protocol 22, not on the MS2130S and MS2131S) shows an input "
+                 "that fits the frame pixel for pixel, black to the right and below; larger ones are scaled down.\n"
                  "HDMI hot-plug: “Only while streaming” makes the source drop the display ~3 s after the last video or "
                  "audio stream stops (idle ~35 mA instead of ~100 mA); each stream start then waits for the source to "
                  "modeset (~1–4 s of NO SIGNAL), and status can't see the input while idle.\n"
@@ -674,7 +729,7 @@ class SettingsWindow(tk.Toplevel):
                 for w in self.hidden_rows.pop(key):
                     w.grid()
                 self.setting_notes.set(self.setting_notes.get() + "\n" + OPTIONAL_NOTES[key])
-            choices = offered(key, choices, s["proto"])
+            choices = offered(key, choices, s["proto"], s.get("chip_s", False))
             if not self._has_focus(live, saved):  # don't fight an open dropdown
                 live["values"] = list(choices.values())
                 saved["values"] = ["Not saved (built-in default)", *choices.values()]
@@ -738,12 +793,12 @@ class SettingsWindow(tk.Toplevel):
 
     def _set_live(self, key):
         live, _saved, choices, *_ = self.setting_widgets[key]
-        val = list(offered(key, choices, self.proto))[live.current()]
+        val = list(offered(key, choices, self.proto, self.chip_s))[live.current()]
         self.run(lambda: self.stick.config(key, val), lambda _v: self.message.set("Applied."))
 
     def _set_saved(self, key):
         _live, saved, choices, *_ = self.setting_widgets[key]
-        val = [0xFF, *offered(key, choices, self.proto)][saved.current()]
+        val = [0xFF, *offered(key, choices, self.proto, self.chip_s)][saved.current()]
         note = " Replug the stick to apply it." if key == 0x03 else ""
         self.run(lambda: self.stick.config(key | CFG_SAVED, val), lambda _v: self.message.set("Boot default saved." + note))
 
@@ -815,7 +870,7 @@ class SettingsWindow(tk.Toplevel):
         ttk.Checkbutton(form, text="Offer HDR (PQ / HLG, BT.2020) for HDR sources and splitters; no tone mapping",
                         variable=self.v_hdr, command=self._form_changed).pack(anchor="w", pady=(4, 0))
         ttk.Label(form, text="Always set: 640×480 (required by HDMI) and selectable RGB range (the firmware reads "
-                             "the source's AVI range bits).\nNot offered: audio above 48 kHz (the MS2130 can't capture it) and 10/12-bit deep colour\n(captured, but the output is 8-bit, so it only raises the link clock).",
+                             "the source's AVI range bits).\nNot offered: audio above 48 kHz (the USB audio is 48 kHz) and 10/12-bit deep colour\n(captured, but the output is 8-bit, so it only raises the link clock).",
                   style="Muted.TLabel", wraplength=500, justify="left").pack(anchor="w", pady=(8, 0))
         for var in [self.v_name, self.v_serial]:
             var.trace_add("write", lambda *_: self._form_changed())

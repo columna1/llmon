@@ -318,7 +318,7 @@ static void help() {
         "             [--audio-device NAME] [--audio-output NAME] [--volume 0..100] [--no-audio] [--mute]\n"
         "             [--kvm TARGET] [--kvm-abs] [--kvm-grab] [--no-ms2130-tune]\n"
         "             [--ms2130-hid DEVICE]  (open-ms2130 HID passthrough for the launcher)\n"
-        "F / double click: fullscreen   V: VSync   P: pillarbox/stretch   Esc / Q: quit\n"
+        "F / double click: fullscreen   V: VSync   P: pillarbox/native/stretch   Esc / Q: quit\n"
         "Up / Down / mouse wheel: volume   M: mute\n"
         "DEVICE: /dev/videoN on Linux; on Windows the path --probe lists, or the device name\n"
         "KVM: --kvm udp://HOST[:5909] or --kvm serial:///dev/ttyUSB0[@9600] (Windows: serial://COM3[@9600])\n"
@@ -518,11 +518,11 @@ int main(int argc,char **argv) {
                         int now=cur>=0 ? ms2130::set_low_latency(path,ms2130::frc_toggle(cur,frc_fast),&why) : -1;
                         if(now>=0) frc_mode=now;
                         if(now<0) std::cerr << "open-ms2130: FRC mode toggle unavailable: " << why << '\n';
-                        else std::cerr << "open-ms2130: " << (now==2 ? "extreme: low-latency single-buffer (can tear), every latency option on" : now ? "low-latency single-buffer (can tear)" : "tear-free double-buffer (+1 frame)") << '\n';
+                        else std::cerr << "open-ms2130: " << (now==2 ? "extreme: low latency (can tear), every latency option on" : now ? "low latency (can tear)" : "tear-free (up to +1 frame)") << '\n';
                     }
                     if(k==SDLK_p && !demo && !reconnecting && cap.running()) {
-                        int v=cap.toggle_aspect();
-                        if(v>=0) std::cerr << "open-ms2130: aspect " << (v ? "pillarbox" : "stretch") << '\n';
+                        int v=cap.next_aspect(ms2130::is_open_fw(path));
+                        if(v>=0) std::cerr << "open-ms2130: aspect " << ms2130::aspect_name(v) << '\n';
                     }
                 }
                 if(e.type==SDL_MOUSEBUTTONDOWN && e.button.clicks==2) view.toggle_fullscreen();
