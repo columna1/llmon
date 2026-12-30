@@ -67,6 +67,14 @@ static inline int frc_on_start(int prev) { return prev == 0 ? 1 : -1; }
 
 // The mode the L key switches to: tear-free, or back to the fast mode the stick had (1 or 2).
 static inline int frc_toggle(int cur, int fast) { return cur ? 0 : fast == 2 ? 2 : 1; }
+
+// Picture layout (UVC Backlight Compensation, settings key 2): 0 stretch, 1 pillarbox / letterbox,
+// 2 native, 1:1 in the top-left corner (status protocol >= 22, not on the MS2130S and MS2131S: the
+// control's maximum says so).
+static inline const char *aspect_name(int v) { return v == 2 ? "native 1:1" : v ? "pillarbox" : "stretch"; }
+
+// The layout the P key switches to: pillarbox, native where the card has it, stretch, and so on.
+static inline int aspect_next(int cur, int max) { return cur == 0 ? 1 : cur == 1 && max >= 2 ? 2 : 0; }
 } // namespace ms2130
 
 #ifdef LLMON_NO_LIBUSB
@@ -209,7 +217,7 @@ static int write_u16le(libusb_device_handle *h, uint8_t hid_if, bool is_s, uint1
 }
 
 // open-ms2130 settings op 0xA2: `A2 key set val` -> resp `A2 key value known`.
-// Key 1 = FRC buffer mode (1 = single-buffer low latency, 0 = double-buffer tear-free, 2 = extreme).
+// Key 1 = FRC buffer mode (1 = low latency, 0 = tear-free, 2 = extreme).
 // Returns the value after the call, or -1 if the firmware lacks the op (protocol < 4).
 static int open_fw_config(libusb_device_handle *h, uint8_t key, bool set, uint8_t val) {
     const uint8_t hid_if = 4;
@@ -230,7 +238,7 @@ struct OpenFwHid {
     explicit OpenFwHid(const std::string &v4l2_path) {
         UsbId id = find_usb_for_v4l2(v4l2_path);
         bool is_s = false;
-        // Not by product ID: open-ms2130 runs on the MS2130S (345f:2132) too, with the same requests
+        // Not by product ID: open-ms2130 runs on the MS2130S and MS2131S (345f:2132, 2133) too, with the same requests
         if (!id.valid || !is_supported_ms213x(id.vid, id.pid, is_s) || !is_open_fw(v4l2_path)) return;
         if (libusb_init(&ctx) < 0) { ctx = nullptr; return; }
         libusb_device **list = nullptr;
@@ -314,7 +322,7 @@ static int hid_passthrough(const std::string &v4l2_path) {
 }
 
 // Apply low-latency MS2130 register tweaks over HID IF 4 (non-fatal on error or non-MS2130 devices).
-// On open-ms2130 firmware this selects the single-buffer FRC mode; *prev_frc receives the mode it
+// On open-ms2130 firmware this selects the low-latency FRC mode; *prev_frc receives the mode it
 // replaced (or -1) so the caller can restore the firmware's tear-free default on exit.
 // *cur_frc receives the mode now active (1 low-latency, 0 tear-free, -1 unknown/not open-ms2130).
 static bool tune_for_v4l2(const std::string &v4l2_path, int *prev_frc = nullptr, int *cur_frc = nullptr) {
@@ -347,7 +355,7 @@ static bool tune_for_v4l2(const std::string &v4l2_path, int *prev_frc = nullptr,
         return false;
     }
 
-    // open-ms2130 firmware already runs in native single-buffer low-latency mode with
+    // open-ms2130 firmware has its own low-latency mode with
     // dynamic input frame-rate matching and auto-bypass UVC BCSH; don't overwrite its timing.
     // The manufacturer string is "open-ms2130" on every board, the product string only on the MS2130.
     libusb_device_descriptor ddesc{};
@@ -366,7 +374,7 @@ static bool tune_for_v4l2(const std::string &v4l2_path, int *prev_frc = nullptr,
             if (cur_frc) *cur_frc = now >= 0 ? now : prev;
             if (now >= 1) {
                 if (prev_frc) *prev_frc = prev;
-                std::cerr << "open-ms2130 firmware detected (single-buffer low-latency FRC"
+                std::cerr << "open-ms2130 firmware detected (low-latency FRC"
                           << (prev == 0 ? " selected, tear-free restored on exit" : now == 2 ? ", extreme" : "")
                           << "; L toggles tear-free)\n";
             } else {

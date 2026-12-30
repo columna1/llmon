@@ -210,6 +210,7 @@ class LauncherTests(unittest.TestCase):
 class FakeCard:
     """What open-ms2130 answers on its HID interface (docs/registers.md), in place of Stick.xfer."""
     KEY_PROTO = {1: 4, 2: 5, 3: 5, 4: 10, 5: 11, 6: 15, 9: 16, 0x0C: 20}
+    pages = {}  # further status pages: page -> its 6 bytes
 
     S_LACKS = (1, 5, 6, 9, 0x0C)  # keys an MS2130S build answers "unknown" for
 
@@ -251,7 +252,7 @@ class FakeCard:
         if op == S.OP_STATUS:
             latency = self.live.get(1, 0)
             page = {0: [self.flags], 4: [self.proto, 18, 1, (latency > 0) | (latency == 2) << 1, self.build],
-                    9: [0, 0, 0, self.sdram, self.usb_clock]}.get(a, [])
+                    9: [0, 0, 0, self.sdram, self.usb_clock], **self.pages}.get(a, [])
             return bytes([op, a, *page]).ljust(8, b"\0")
         if op == S.OP_CONFIG and a == S.CFG_RESET and self.proto >= 5:
             if b:
@@ -366,12 +367,12 @@ class Protocol20Tests(unittest.TestCase):
     LATENCY = S.SETTINGS[0][2]
 
     def test_latency_has_three_values(self):
-        for proto, value, low, extreme, text in ((20, 2, 1, 1, "extreme: low latency (single buffer), every latency option on"),
-                                                 (21, 2, 1, 1, "extreme: low latency (single buffer), every latency option on"),
-                                                 (21, 1, 1, 0, "low latency (single buffer)"),
-                                                 (20, 1, 1, 0, "low latency (single buffer)"),
-                                                 (20, 0, 0, 0, "tear-free (double buffer)"),
-                                                 (19, 1, 1, 0, "low latency (single buffer)")):
+        for proto, value, low, extreme, text in ((20, 2, 1, 1, "extreme: low latency, every latency option on"),
+                                                 (21, 2, 1, 1, "extreme: low latency, every latency option on"),
+                                                 (21, 1, 1, 0, "low latency (can tear)"),
+                                                 (20, 1, 1, 0, "low latency (can tear)"),
+                                                 (20, 0, 0, 0, "tear-free (whole frames)"),
+                                                 (19, 1, 1, 0, "low latency (can tear)")):
             with self.subTest(proto=proto, value=value):
                 s = FakeCard(proto, saved={1: value}).stick().status()
                 self.assertEqual((s["low_latency"], s["extreme"], s["cfg"][1], s["cfg"][1 | S.CFG_SAVED]), (low, extreme, value, value))
@@ -786,7 +787,7 @@ class Protocol20Tests(unittest.TestCase):
             return self.subTest(name), tempfile.TemporaryDirectory()
         rom, rom_s = ("534d", "2130"), ("345f", "0001")
         for product, loader, option in (("2131", rom, "-b ms2131 IMAGE;"), ("2130", rom, "-b ms2130 IMAGE;"),
-                                        ("2132", rom_s, "-b ms2130s IMAGE;"),
+                                        ("2132", rom_s, "-b ms2130s IMAGE;"), ("2133", rom_s, "-b ms2131s IMAGE;"),
                                         ("2199", rom, "-b ms2130 IMAGE or -b ms2131 IMAGE, whichever chip")):
             sub, tmp = scenario(f"loader on the card's port, card was 345f:{product}")
             with sub, tmp as temp, patch.object(S, "SYSFS_V4L", Path(temp) / "video4linux"):
@@ -885,6 +886,69 @@ class Protocol20Tests(unittest.TestCase):
                 self.assertIn(why, window.message.set.call_args.args[0])
                 window._got_status.assert_not_called()
                 self.assertFalse(window.restarting)
+
+
+class Protocol22Tests(unittest.TestCase):
+    ASPECT = next(choices for key, _label, choices, *_ in S.SETTINGS if key == 0x02)
+
+    def test_native_only_where_the_card_has_it(self):
+        for proto, chip_s, has in ((22, False, True), (21, False, False), (22, True, False)):
+            with self.subTest(proto=proto, chip_s=chip_s):
+                card = FakeCard(proto, chip_s=chip_s)
+                stick = card.stick()
+                s = stick.status()
+                self.assertEqual((s["chip_s"], stick.chip_s), (chip_s, chip_s))
+                self.assertEqual(list(S.offered(0x02, self.ASPECT, proto, chip_s)), [1, 2, 0] if has else [1, 0])
+                for key in (0x02, 0x02 | S.CFG_SAVED):
+                    if has:
+                        self.assertEqual(stick.config(key, 2), 2)
+                    else:
+                        with self.assertRaises(S.StickError):
+                            stick.config(key, 2)
+                self.assertEqual(card.writes(), [(0x02, 2), (0x82, 2)] if has else [])
+                window = bare_window(stick, proto)
+                window.chip_s = chip_s
+                live, saved = MagicMock(), MagicMock()
+                window.setting_widgets = {2: (live, saved, self.ASPECT, 5, True)}
+                live.current.return_value = saved.current.return_value = 2 if has else 1  # stretch / its row
+                window._set_live(2)
+                self.assertEqual(card.live[2], 0)
+
+    def test_picture_and_link_rows(self):
+        card = FakeCard(22, flags=0x01 | 0x08 | 0x20 | 0x80)
+        card.pages = {17: [0, 0, 5, 0, 0xFF, 0x7F], 18: [0x80, 2, 0xE0, 1, 3, 2], 14: [0, 0, 0, 1],
+                      2: [0x00, 0x77, 0x01, 0], 3: [1, 1]}
+        rows = dict(S.describe(card.stick().status()))
+        self.assertEqual(rows["Picture"], "640×480, top left in the frame, 1:1 (pixel-exact)")
+        self.assertTrue(rows["UVC output"].endswith(", native"), rows["UVC output"])
+        self.assertIn("ch0 0, ch1 5, ch2 32767+", rows["HDMI link"])
+        self.assertEqual(rows["HDMI audio"], "96000 Hz (resampled to 48 kHz), audio FIFO stuck")
+        card.proto = 17
+        rows = dict(S.describe(card.stick().status()))
+        self.assertIn("unsupported: this firmware only takes ≤ 48 kHz", rows["HDMI audio"])
+        self.assertNotIn("Picture", rows)
+        self.assertIsNone(S.link_text([0xFFFF] * 3))
+        self.assertEqual(S.link_text([0] * 3), "no errors since the last link setup")
+        card.proto = 22
+        card.pages = {15: [3, 4], 1: [0, 0, 0, 0, 0x00, 0x63]}
+        rows = dict(S.describe(card.stick().status()))
+        self.assertIn("148.50 MHz clock but no picture", rows["HDMI input"])
+
+    def test_s_board_status(self):
+        card = FakeCard(22, chip_s=True, flags=0x08 | 0x20)
+        for fmt, size, text in ((2, 16, "MJPEG 3840×2160"), (3, 18, "NV12 2560×1080"), (4, 20, "RGB24 1280×800")):
+            card.pages = {3: [fmt, size, 0x0A, 0x8B, 2, 0]}
+            rows = dict(S.describe(card.stick().status()))
+            self.assertIn(text + " @ 60.00 fps", rows["UVC output"])
+            self.assertNotIn("FRC mode", rows)
+            self.assertNotIn("Picture", rows)
+
+    def test_1080p120_edid(self):
+        self.assertNotIn("1080p120", E.EdidConfig().modes)
+        e = E.build(E.PRESETS["1080p120 (consoles with a 120 Hz option)"])
+        cfg, _notes, exact = E.parse(e)
+        self.assertTrue(exact)
+        self.assertEqual((cfg.preferred, cfg.modes), ("1080p60", {"640x480", "720p60", "1080p60", "1080p120"}))
 
 
 if __name__ == "__main__":

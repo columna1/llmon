@@ -73,6 +73,7 @@ CATALOG = [
     Mode("1360x768", "1360×768 @ 60", _t(85500, 1360, 432, 64, 112, 768, 27, 3, 6, True, True)),
     Mode("1440x900", "1440×900 @ 60", _t(106500, 1440, 464, 80, 152, 900, 34, 3, 6, False, True), std=(0x95, 0x00)),
     Mode("1600x900", "1600×900 @ 60 (reduced blanking)", _t(108000, 1600, 200, 24, 80, 900, 100, 1, 3, True, True), std=(0xA9, 0xC0)),
+    Mode("1080p120", "1920×1080 @ 120 (MS2130: up to 60 fps, softer)", _t(297000, 1920, 280, 88, 44, 1080, 45, 4, 5, True, True), vics=(63,), dtd_wanted=True),
     Mode("1080p60", "1920×1080 @ 60", _t(148500, 1920, 280, 88, 44, 1080, 45, 4, 5, True, True), vics=(16,), std=(0xD1, 0xC0)),
     Mode("1080p50", "1920×1080 @ 50", _t(148500, 1920, 720, 528, 44, 1080, 45, 4, 5, True, True), vics=(31,)),
     Mode("1080p30", "1920×1080 @ 30", _t(74250, 1920, 280, 88, 44, 1080, 45, 4, 5, True, True), vics=(34,)),
@@ -85,6 +86,8 @@ CATALOG = [
     Mode("2160p24", "3840×2160 @ 24", _t(297000, 3840, 1660, 1276, 88, 2160, 90, 8, 10, True, True), vics=(93,), hdmi_vic=3),
 ]
 BY_KEY = {m.key: m for m in CATALOG}
+# The built-in EDID of the MS2130 and MS2131 leaves 1080p120 out: they store it narrower, at up to 60 fps
+BUILT_IN = {m.key for m in CATALOG} - {"1080p120"}
 
 
 @dataclass
@@ -92,7 +95,7 @@ class EdidConfig:
     name: str = "open-ms2130"
     serial: int = 1
     preferred: str = "1080p60"
-    modes: set = field(default_factory=lambda: {m.key for m in CATALOG})
+    modes: set = field(default_factory=lambda: set(BUILT_IN))
     audio_rates: set = field(default_factory=lambda: {32, 44, 48})  # kHz (44 = 44.1)
     qs: bool = True          # RGB quantization range selectable (VCDB): sources send an explicit AVI Q
     ycbcr: bool = True       # advertise YCbCr 4:4:4 and 4:2:2 input
@@ -116,6 +119,8 @@ PRESETS = {
     "1080p60 only": EdidConfig(name="OMS 1080p60", serial=3, modes={"640x480", "1080p60"}),
     "1440p30 (true 30 Hz sources)": EdidConfig(name="OMS 1440p30", serial=7, preferred="1440p30",
                                                modes={"640x480", "1440p30"}),
+    "1080p120 (consoles with a 120 Hz option)": EdidConfig(name="OMS 1080p120", serial=8,
+                                                           modes={"640x480", "720p60", "1080p60", "1080p120"}),
     "720p120 (high frame rate)": EdidConfig(name="OMS 720p120", serial=4, preferred="720p120",
                                             modes={"640x480", "720p60", "720p120"}),
     "4:3 retro / BIOS": EdidConfig(name="OMS 4x3", serial=5, preferred="1024x768", width_mm=400, height_mm=300,
@@ -325,7 +330,7 @@ def parse(e):
                         r = body[j + 1]
                         cfg.audio_rates |= {k for k, bit in ((32, 1), (44, 2), (48, 4)) if r & bit}
                         if r & 0x78:
-                            notes.append("Audio rates above 48 kHz dropped: the MS2130 can't capture them")
+                            notes.append("Audio rates above 48 kHz dropped: the USB audio is 48 kHz")
             elif tag == 7 and n >= 2 and body[0] == 0:    # Video Capability Data Block
                 cfg.qs = bool(body[1] & 0x40)
             elif tag == 7 and n >= 2 and body[0] == 6:    # HDR Static Metadata Data Block

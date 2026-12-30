@@ -415,7 +415,7 @@ static void help() {
         "             [--audio-device NAME] [--audio-output NAME] [--volume 0..100] [--no-audio] [--mute]\n"
         "             [--kvm TARGET] [--kvm-abs] [--kvm-grab] [--no-ms2130-tune]\n"
         "             [--ms2130-hid /dev/videoN]  (open-ms2130 HID passthrough for the launcher)\n"
-        "F / double click: fullscreen   V: VSync   P: pillarbox/stretch   Esc / Q: quit\n"
+        "F / double click: fullscreen   V: VSync   P: pillarbox/native/stretch   Esc / Q: quit\n"
         "Up / Down / mouse wheel: volume   M: mute\n"
         "KVM: --kvm udp://HOST[:5909] or --kvm serial:///dev/ttyUSB0[@9600]\n"
         "     Right Ctrl (or Ctrl+Alt+G): grab / release keyboard & mouse\n"
@@ -604,15 +604,18 @@ int main(int argc,char **argv) {
                         int now=cur>=0 ? ms2130::set_low_latency(path,ms2130::frc_toggle(cur,frc_fast),&why) : -1;
                         if(now>=0) frc_mode=now;
                         if(now<0) std::cerr << "open-ms2130: FRC mode toggle unavailable: " << why << '\n';
-                        else std::cerr << "open-ms2130: " << (now==2 ? "extreme: low-latency single-buffer (can tear), every latency option on" : now ? "low-latency single-buffer (can tear)" : "tear-free double-buffer (+1 frame)") << '\n';
+                        else std::cerr << "open-ms2130: " << (now==2 ? "extreme: low latency (can tear), every latency option on" : now ? "low latency (can tear)" : "tear-free (up to +1 frame)") << '\n';
                     }
                     if(k==SDLK_p && !demo && !reconnecting && cap.fd>=0) {
                         v4l2_control ctrl{};
                         ctrl.id=V4L2_CID_BACKLIGHT_COMPENSATION;
                         if(ioctl(cap.fd,VIDIOC_G_CTRL,&ctrl)==0) {
-                            ctrl.value=ctrl.value ? 0 : 1;
+                            v4l2_queryctrl range{};
+                            range.id=ctrl.id;
+                            int max=ms2130::is_open_fw(path) && ioctl(cap.fd,VIDIOC_QUERYCTRL,&range)==0 ? range.maximum : 1;
+                            ctrl.value=ms2130::aspect_next(ctrl.value,max);
                             if(ioctl(cap.fd,VIDIOC_S_CTRL,&ctrl)==0) {
-                                std::cerr << "open-ms2130: aspect " << (ctrl.value ? "pillarbox" : "stretch") << '\n';
+                                std::cerr << "open-ms2130: aspect " << ms2130::aspect_name(ctrl.value) << '\n';
                             }
                         }
                     }
